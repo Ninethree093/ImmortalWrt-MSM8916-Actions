@@ -597,31 +597,49 @@ jobs:
         pattern: OpenWrt_firmware_*
         path: artifacts
 
-    # 不只看 artifact 在不在，而是逐个机型核对「像样的固件」是否齐全。
-    # 0 字节的 sysupgrade.bin 也能让 artifact 存在，所以必须查文件、查体积。
-    - name: 校验产物完整性
+    # 先把所有产物摊平到 out/，再按文件名里的机型逐个核对。
+    #
+    # 不能假设 download-artifact 的目录布局：只匹配到一个 artifact 时，它把内容
+    # 直接摊平到 path 下，不会建 OpenWrt_firmware_<机型>/ 子目录。第一版按子目录取，
+    # 结果 246MB 明明下全了却报「缺少机型 jz02v10 的产物目录」（V35）。
+    # 这里用 find 递归收集，两种布局都能覆盖。
+    - name: 汇总、校验完整性、生成校验和
+      id: assemble
       run: |
+        mkdir -p out
+        find artifacts -type f -print0 | while IFS= read -r -d '' f; do
+          cp -n "$f" "out/$(basename "$f")" || true
+        done
+
+        cd out
+        DEVS=$(ls meta.*.txt 2>/dev/null | sed 's/^meta\.//; s/\.txt$//' | sort)
+        echo "实际产出机型（$(echo $DEVS | wc -w) 个）: ${DEVS:-无}"
+        echo "文件数：$(ls -1 | wc -l)"
+        echo "devs=$(echo $DEVS)" >> "$GITHUB_OUTPUT"
+
+        # ---- 校验：每个期望机型都必须有像样的固件 ----
         EXPECTED="${{ needs.setup.outputs.list }}"
         echo "期望机型（$(echo $EXPECTED | wc -w) 个）: $EXPECTED"
         fail=0
-
         for d in $EXPECTED; do
-          dir="artifacts/OpenWrt_firmware_$d"
-          if [ ! -d "$dir" ]; then
-            echo "::error::缺少机型 $d 的产物目录"
+          # 该机型的所有文件（文件名里带 -<机型>- 或 .<机型>.）
+          files=$(ls -1 | grep -E "[-.]${d}([-.]|$)" || true)
+          if [ -z "$files" ]; then
+            echo "::error::$d 没有任何文件"
             fail=$((fail+1)); continue
           fi
 
-          for pat in '*-squashfs-sysupgrade.bin' '*-squashfs-system.img' '*-squashfs-boot.img' '*.manifest'; do
-            n=$(find "$dir" -maxdepth 1 -name "$pat" -size +0c | wc -l)
-            if [ "$n" -eq 0 ]; then
-              echo "::error::$d 缺少 $pat（或文件为空）"
+          for key in 'squashfs-sysupgrade.bin' 'squashfs-system.img' 'squashfs-boot.img' '.manifest'; do
+            if ! printf '%s\n' "$files" | grep -q -- "$key"; then
+              echo "::error::$d 缺少 *$key"
               fail=$((fail+1))
             fi
           done
 
           # 体积下限：msm8916 的 sysupgrade 在 100MB 量级，低于 20MB 一定不是完整固件
-          sz=$(find "$dir" -maxdepth 1 -name '*-squashfs-sysupgrade.bin' -printf '%s\n' 2>/dev/null | sort -n | tail -1)
+          fsz=$(printf '%s\n' "$files" | grep -- 'squashfs-sysupgrade.bin' | head -1)
+          sz=0
+          [ -n "$fsz" ] && sz=$(stat -c %s "$fsz" 2>/dev/null || echo 0)
           sz=${sz:-0}
           if [ "$sz" -lt 20000000 ]; then
             echo "::error::$d 的 sysupgrade.bin 只有 $sz 字节，不像编译完成的固件"
@@ -637,32 +655,14 @@ jobs:
         fi
         echo "✅ $(echo $EXPECTED | wc -w) 个机型的产物都完整"
 
-    - name: 汇总并生成校验和
-      id: assemble
-      run: |
-        mkdir -p out
-        # 各机型固件文件名自带机型，元数据已加机型后缀，理论上不会重名；
-        # 用 -n 兜底，避免重试产生的重复 artifact 互相覆盖。
-        find artifacts -type f -print0 | while IFS= read -r -d '' f; do
-          cp -n "$f" "out/$(basename "$f")" || true
-        done
-
-        cd out
-        DEVS=$(ls meta.*.txt 2>/dev/null | sed 's/^meta\.//; s/\.txt$//' | sort)
-        [ -n "$DEVS" ] || DEVS=""
-        echo "devs=$(echo $DEVS)" >> "$GITHUB_OUTPUT"
-        echo "===== 文件数：$(ls -1 | wc -l)，机型：$(echo $DEVS | wc -w) 个 ====="
-        ls -lh | head -40
-
-        # 先给每个机型单独出份校验清单：一个 Release 里塞了 13 个机型时，
-        # 用户只关心自己那 9 个文件，不想在全量清单里翻。
+        # ---- 每个机型一份校验清单 + 一份全量 ----
         for d in $DEVS; do
           ls -1 | grep -E "[-.]${d}([-.]|$)" | grep -v '^sha256sums' \
             | while IFS= read -r f; do sha256sum "$f"; done > "sha256sums.$d"
           echo "  sha256sums.$d -> $(wc -l < "sha256sums.$d") 个文件"
         done
 
-        # 再出全量：覆盖 out/ 下所有文件（含上面那些按机型的清单）
+        # 全量：覆盖 out/ 下所有文件（含上面那些按机型的清单）
         sha256sum * > ../sha256sums
         mv ../sha256sums .
         echo "===== sha256sums 行数：$(wc -l < sha256sums) ====="
