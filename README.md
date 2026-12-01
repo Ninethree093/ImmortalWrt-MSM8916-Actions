@@ -5,6 +5,7 @@
 - 13 个机型，可单选一个或全编
 - 源码可选 immortalwrt 的**分支**（跟随上游更新）或**稳定版 tag**（出正式版号）
 - 产物自动发布到 Releases，附完整包清单与校验和
+- **刷机后可以单独编译 kmod 补装**，产物挂回同一个 Release（见「单独编译内核模块」）
 - 25.12 / v25.12.x 已**实机验证可启动**；master 已编译通过（内核 6.18）
 
 本仓库只保留 msm8916 相关的编译流程，其它机型（mt7620 / mt7621 / mt7628 / XG-040G / sy108 等）已移除。
@@ -19,14 +20,26 @@
 - **提 PR 请指向本仓库**：fork 的默认 PR 目标是父仓库，别提交到上游去。
 - **许可证沿用 fork 继承的 GPL-3.0**（覆盖本仓库自有文件），`scripts/msm89xx` 另按上游 GPL-2.0，详见文末「许可证」。
 
-> 旧的 `main` 分支是 fork 时带过来的历史内容（新分支是 `immortalwrt`），如果不需要可以删掉，删掉之后 “Sync fork” 按钮也会消失，能避免误点。
+> 旧的 `main` 分支（fork 时带过来的历史内容）已删除，现在只有 `immortalwrt` 一个分支，“Sync fork” 按钮也随之消失，不会误点。
 
 ## 工作流
 
 | 工作流 | 作用 |
 | --- | --- |
 | `Build_imm_高通_8916.yml` | 编译 msm8916 固件的 13 个机型矩阵，自动发布 Release（标签 `MSM8916-<分支>-<日期>-V<构建号>`），手动触发（已去掉定时） |
+| `Build_kmods_msm8916.yml` | **单独编译 kmod / 额外软件包**，产物挂到指定的固件 Release 上（见后文） |
 | `Build_bootloader_msm8916.yml` | 编译 lk2nd / lk1st 引导（`aboot.bin`、`lk2nd.img`），产物名 `msm8916-bootloader` |
+
+固件构建分两段：
+
+```
+build  job × N   每个机型一个 job，只负责编译 + 上传 artifact
+       ↓
+publish job      等全部机型结束，汇总所有产物 → 生成全量 sha256sums → 发一次 Release
+```
+
+之所以拆成两段：以前 13 个 job 各自调 release-action 往同一个 tag 里塞文件，能不能全传上去看运气；而 `config.buildinfo`、`sha256sums` 这类文件名不带机型，只能靠「非 jz02v10 机型直接删掉」来避开覆盖，代价是全机型发布时校验和只覆盖了 jz02v10。现在元数据统一加机型后缀保留，校验和由 publish 一次性算全量。
+
 
 ## 选择 immortalwrt 源码（分支 / 稳定版二合一）
 
@@ -103,7 +116,7 @@ MSM8916-<源码>-<日期>-V<构建号>
 
 Release 正文包含编译时间、机型、版本类型（稳定版 / 快照版）、源码、内核、管理地址，以及本次实际带上的 `luci-app-*` 清单。
 
-附件一共 9 个：
+**每个机型**附 9 个文件（全机型发布时这些文件平铺在同一个 Release 里，靠文件名里的机型区分）：
 
 | 文件 | 用途 |
 | --- | --- |
@@ -111,16 +124,76 @@ Release 正文包含编译时间、机型、版本类型（稳定版 / 快照版
 | `*-squashfs-system.img` | 首次刷机的 rootfs，改名为 `rootfs.img` |
 | `*-squashfs-boot.img` | 首次刷机的内核，改名为 `boot.img` |
 | `*.manifest` | 本次固件的完整包清单 |
-| `config.buildinfo` / `feeds.buildinfo` / `version.buildinfo` | 构建输入快照，便于复现 |
-| `profiles.json` / `sha256sums` | 机型列表 / 校验和 |
+| `config.buildinfo.<机型>` / `feeds.buildinfo.<机型>` / `version.buildinfo.<机型>` | 构建输入快照，便于复现 |
+| `profiles.json.<机型>` | 该机型在源码里的 profile 定义 |
+| `config.<机型>.config` | **构建时实际使用的完整 .config**，单独编译 kmod 时作基线 |
+| `meta.<机型>.txt` | 机型 / 源码 / 内核 / 提交号等一行一个字段，便于脚本解析 |
 
-构建过程中还会额外上传一个 `build-config` artifact（含最终的 `.config` 和 `feeds.conf.default`），排查问题时用得上。
+校验和是整个 Release 一份 `sha256sums`，覆盖本次发布的全部文件：
+
+```sh
+sha256sum -c sha256sums
+```
+
+构建过程中还会额外上传 `build-config-<机型>` artifact（含最终的 `.config` 和 `feeds.conf.default`），排查问题时用得上。
+
+## 单独编译内核模块（刷机后补装 kmod）
+
+> **为什么需要这个**：`msm89xx` 是本项目自带的 target，上游不发布它的软件源，固件只能挂 `aarch64_generic` 的通用包源，`kmod-*` 一律装不上。想在刷机后补一个 exfat、USB 网卡、WireGuard 之类需要内核模块的东西，**只能重新编译**。
+
+工作流 `Build_kmods_msm8916.yml` 做的事就是「用同一份源码 + 同一份 .config，只编包不产固件」：
+
+| 输入 | 说明 |
+| --- | --- |
+| `release_tag` | 要挂到哪个固件 Release，如 `MSM8916-v25.12.2-2026.11.06-V21` |
+| `source` | `auto`（默认，从 Release 说明里读）或手动指定分支/tag |
+| `device` | 取哪个机型的 `config.<机型>.config` 作基线，默认 `jz02v10` |
+| `packages` | 空格或逗号分隔的包名；填 `all-kmods` 表示全部内核模块（默认） |
+| `upload` | 是否把产物挂回该 Release |
+
+流程：
+
+1. 从目标 Release 里下载 `config.<机型>.config` —— 它是固件构建时 `defconfig` 之后的完整配置，能精确复现内核配置
+2. 用同一个分支/tag 克隆源码，跑同一套 target 覆盖、feeds 钉版
+3. 只 `make package/<目录>/compile`，不产固件
+4. 打包成 `kmods-<源码>-<机型>-<内核>-<时间>.tar.zst`，里面含 `packages/`、`COMPAT.txt`、`install.sh`
+
+在设备上装：
+
+```sh
+tar --zstd -xf kmods-*.tar.zst
+cd kmods
+sh install.sh        # 自动判断 apk / opkg
+```
+
+**兼容性前提**：kmod 的 vermagic 与内核版本、内核配置绑定。产物只对**同一个 Release 编出来的固件**有效，跨 Release 混装会被内核拒绝加载（报 `version magic ... should be ...`）。`COMPAT.txt` 里记了源码分支、内核 PATCHVER、配置 SHA256，对不上就别装。
+
+> `device` 只影响取哪份 `.config` 作基线。同一 Release 内各机型的差异只有 modem/wcnss 固件包，与 kmod 无关，所以**任选一个机型编出来的 kmod，对同一 Release 的所有机型通用**。
+
 
 ## 支持机型
 
 `jz02v10` `ufi001c` `ufi001b` `ufi103s` `qrzl903` `w001` `ufi003` `uz801` `mf32` `mf601` `wf2` `sp970v11` `sp970v10`
 
-对应的编译配置位于 `config/<机型>.config`。
+## 配置文件结构
+
+13 个机型的 `.config` 有 **99% 是相同的**，只有 8 个符号跟着机型变（设备选择、profile、modem / wcnss / nv 三个固件包）。所以拆成两半：
+
+```
+config/
+  base.config          13 个机型共用（约 345 KB）
+  devices/<机型>.config 每个机型 8 行增量
+```
+
+构建时用 `scripts/build-config.sh <机型> openwrt/.config` 把两份拼起来。拼接顺序不能反——kconfig 后出现的赋值覆盖先出现的，所以必须 base 在前、机型 delta 在后。
+
+这样做的收益：
+
+- 仓库少存 4.3 MB
+- 改一个全局选项（换主题、加插件）只改 `base.config` **一处**，不用在 13 个文件里重复改（以前很容易漏改）
+- 加机型只写 8 行 delta
+
+> 拆分时做过符号级等价校验：13 个机型逐符号比对，与原 `config/<机型>.config` 完全一致。
 
 ## 选择机型
 
@@ -129,18 +202,23 @@ Release 正文包含编译时间、机型、版本类型（稳定版 / 快照版
 - `all`（默认）= 全部 13 个机型，13 个 job 并行
 - 具体某一个机型 = 只跑 1 个 job
 
-工作流先跑一个 `setup` 任务解析名单（校验 `config/<机型>.config` 是否存在，填错会列出所有可用机型并失败），再把结果通过 `fromJSON` 喂给 `build` 的矩阵。
+工作流先跑一个 `setup` 任务解析名单，再把结果通过 `fromJSON` 喂给 `build` 的矩阵。机型清单直接从 `config/devices/*.config` 派生，不再是工作流里维护一份 `ALL_DEVICES` 列表——以前那份列表和实际文件很容易不同步。
 
-**增删机型**：加一个 `config/<机型>.config`，然后改两处——`env.ALL_DEVICES` 和 `inputs.device.options` 里同步加上名字。`strategy.matrix` 是动态生成的，不用动。
+**增删机型**（两处）：
+
+1. 加 `config/devices/<机型>.config`（照抄一个现有的，把机型名换掉）
+2. `inputs.device.options` 里加一行
+
+`strategy.matrix` 和 `setup` 的机型清单都是动态的，不用动。
 
 ## 默认插件
 
-`config/*.config` 里已经调好，13 个机型一致：
+`config/base.config` 里已经调好，13 个机型一致：
 
 - **不含** `luci-app-simadmin`（`CONFIG_PACKAGE_luci-app-simadmin is not set`）
 - **包含** `luci-app-openclash`（`CONFIG_PACKAGE_luci-app-openclash=y`，来自 `small` feed）
 
-需要改的话直接改 `config/<机型>.config` 里对应那行。
+需要改的话直接改 `config/base.config` 里对应那行，13 个机型一起生效。只想改某个机型，就写进 `config/devices/<机型>.config`（后拼接，会覆盖 base）。
 
 - 管理地址：`192.168.10.1`
 - 默认用户：`root`，默认密码：空
@@ -148,17 +226,40 @@ Release 正文包含编译时间、机型、版本类型（稳定版 / 快照版
 ## 目录说明
 
 ```
-.github/workflows/             两个 msm8916 工作流
-config/                        13 个机型的 .config
-diy-part1.sh                   打入 msm89xx target / package / toolchain，追加 feeds
-diy-part2.sh                   改默认 IP、主题、files-8916 覆盖、firewall4 fullcone 补丁
-check-patches.sh               编译前 backports 补丁预检
-scripts/msm89xx/               msm8916 的 target / package / toolchain 源码
-scripts/files-8916/            固件里的 /etc 覆盖文件（网络、apk/opkg 源、modem 初始化等）
-scripts/diy-part.sh            修 onionshare-cli 依赖警告
-scripts/show_hardware_info.sh  打印 runner 硬件信息
-flash.zip                      首次刷机用的线刷包
+.github/workflows/               三个 msm8916 工作流（固件 / kmod / bootloader）
+config/base.config               13 个机型共用的 .config
+config/devices/<机型>.config      每个机型 8 行增量
+diy-part1.sh                     打入 msm89xx target / package / toolchain，追加 feeds
+diy-part2.sh                     改默认 IP、主题、files-8916 覆盖、firewall4 fullcone 补丁
+check-patches.sh                 编译前 backports 补丁预检
+scripts/build-config.sh          base.config + 机型 delta → .config
+scripts/check-files-overlay.sh   校验 files-8916：每个 init.d 脚本都有人 enable、引用名对得上
+scripts/find-package.sh          包名 → make 目标目录（kmod 编译用）
+scripts/deps-ubuntu.txt          编译依赖清单（不用再 curl 远程文件当包名执行）
+scripts/msm89xx/                 msm8916 的 target / package / toolchain 源码
+scripts/files-8916/              固件里的 /etc 覆盖文件（网络、apk/opkg 源、modem 初始化等）
+scripts/diy-part.sh              修 onionshare-cli 依赖警告
+scripts/show_hardware_info.sh    打印 runner 硬件信息
+docs/适配实录.md                  改造过程、问题档案与可复用方法
+flash.zip                        首次刷机用的线刷包
 ```
+
+## 已知限制
+
+**固件只能挂 `aarch64_generic` 的通用包源，`kmod-*` 一律装不上。**
+
+这不是配置问题，是架构限制：`msm89xx` 是本项目自带的 target，上游不发布它的 target 源（`releases/*/targets/msm89xx/msm8916/packages` 是 404）。而 `targets/armsr/armv8` 虽然能 200，但那是 armsr 设备的 target 源，它的 kmod 装到 msm8916 上会把系统搞坏，所以特意不写进软件源。
+
+影响：想加任何需要内核模块的功能——exfat / ntfs 文件系统、USB 网卡声卡驱动、各类 VPN 的内核部分、额外 QoS 模块——**都必须重新编译固件**，没有在线安装这条路。
+
+可行的替代路径：
+
+| 做法 | 适用 |
+| --- | --- |
+| 把 `CONFIG_PACKAGE_kmod-xxx=y` 写进 `config/base.config`，重编固件 | 长期需要 |
+| 用 `Build_kmods_msm8916.yml` 单独编 kmod，传到设备装 | 已刷机、只补一两个模块 |
+
+纯用户态的包（`luci-app-*`、`curl`、`python3` 之类）不受影响，正常 `apk add` 就能装。
 
 ## 刷机
 
@@ -185,8 +286,21 @@ flash.zip                      首次刷机用的线刷包
 | `flash.zip` 内的第三方工具与厂商镜像 | 见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) |
 
 > GPL-2.0 与 GPL-3.0 不能合并为单一作品，所以上述两部分是**并列的独立组件**，根目录 `LICENSE` 只覆盖自有文件。
->
-> `flash.zip` 里的 `aboot.bin`、`hyp.mbn`、`rpm.mbn`、`sbl1.mbn`、`tz.mbn` 是从原厂固件提取的高通签名镜像，**没有可再分发的授权**，正式发布前建议移除。
+
+### flash.zip 里的专有镜像（建议处理）
+
+`flash.zip` 里有几个文件**没有可再分发的授权**，公开托管有被投诉下架的风险：
+
+| 文件 | 来源 | 替代办法 |
+| --- | --- | --- |
+| `aboot.bin` | 原厂固件提取 | 由 `Build_bootloader_msm8916.yml` 用 qtestsign 现编，开源可分发 |
+| `hyp.mbn` `rpm.mbn` `sbl1.mbn` `tz.mbn` | 原厂固件提取 | 从你自己的设备 `dd` 出来，别用仓库里这份 |
+| `fsg.bin` `fsc.bin` `modemst1.bin` `modemst2.bin` | 设备专有分区 | README 刷机步骤里的 `fastboot oem read-partition` 就是从本机读，本来就该用自己机型的 |
+| `adb.exe` `fastboot.exe` `*.dll` `mke2fs.exe` 等 | Android platform-tools | 从 Google 官方 platform-tools 下载 |
+
+`flash.sh` / `flash.bat` / `gpt_*.bin` 是本项目自己的脚本和分区表，可以保留。
+
+想把专有文件从仓库里摘掉的话，把这几个文件删掉、在 README 里说明「首次刷机需自备」即可——`aboot.bin` 和 `lk2nd.img` 走 bootloader 工作流的产物，其余按上表自备。
 
 ## 鸣谢
 
