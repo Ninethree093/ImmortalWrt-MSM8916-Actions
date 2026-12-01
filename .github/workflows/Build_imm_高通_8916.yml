@@ -368,6 +368,14 @@ jobs:
         chmod +x scripts/check-files-overlay.sh
         scripts/check-files-overlay.sh
 
+    # 上游 feeds/packages/lang/rust 会去下载预编译 LLVM，稳定版 commit 往往没有这份产物，
+    # 直接 curl 404 让整个 world 构建失败（#33 就是这么挂的）。当前配置不需要 rust，
+    # 这里把它置空；真需要 rust 时会告警并原样保留。
+    - name: 处理 rust host 编译
+      run: |
+        chmod +x scripts/fix-rust-host.sh
+        scripts/fix-rust-host.sh openwrt
+
     - name: SSH 调试有效时间6h! 连接后输入q 输入exit即可退出，自动继续后续编译流程
       # 钉 sha：这个 action 会往 runner 里开 SSH，而 runner 持有 GITHUB_TOKEN 和
       # contents: write，是整条链路里权限最高的第三方组件，不能让上游主干改代码就生效。
