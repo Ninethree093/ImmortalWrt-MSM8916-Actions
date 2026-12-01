@@ -1,6 +1,22 @@
 #!/bin/sh
-chmod +x /etc/init.d/auto-apn
-/etc/init.d/auto-apn enable
-chmod +x /etc/init.d/sta_wifi
-/etc/init.d/sta_wifi enable
+# 开机首次运行：启用自动 APN 与 WiFi 中继。
+#
+# 注意 init.d 脚本的文件名是 auto_apn / sta_wifi（下划线），这里必须用完全一致的
+# 名字。uci-defaults 没有 set -e，写错名字只会往 stderr 打一行 not found，
+# 表现是「自动 APN 完全不生效、插卡上不了网」却查不到报错。
+# 2026-12 修过一次：原写法是 /etc/init.d/auto-apn（中划线），从未生效过。
+
+for svc in auto_apn sta_wifi; do
+	if [ ! -f "/etc/init.d/$svc" ]; then
+		logger -t modem-setup "错误: 缺少 /etc/init.d/$svc，跳过启用"
+		continue
+	fi
+	chmod +x "/etc/init.d/$svc"
+	if "/etc/init.d/$svc" enable; then
+		logger -t modem-setup "已启用 $svc"
+	else
+		logger -t modem-setup "错误: 启用 $svc 失败"
+	fi
+done
+
 exit 0
