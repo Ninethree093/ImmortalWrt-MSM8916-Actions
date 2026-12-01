@@ -510,7 +510,8 @@ jobs:
 
     - name: 挂到目标 Release
       if: steps.collect.outputs.count != '0' && inputs.upload
-      uses: ncipollo/release-action@v1
+      # 钉 sha：持有 contents: write，能改写仓库的 Release 资产
+      uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd  # v1.21.0
       with:
         tag: ${{ inputs.release_tag }}
         allowUpdates: true

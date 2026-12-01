@@ -1,5 +1,13 @@
 name: Build_imm_高通_8916
 
+# Action 版本固定策略（2026-12 统一）：
+#   - GitHub 官方的 actions/* 钉 major（@v7 / @v5）：
+#     上游修 bug 能自动拿到，破坏性变更需要跳 major 才会生效，这是官方推荐做法
+#   - 第三方且持有写权限的钉 40 位 commit sha：
+#     ncipollo/release-action（改写 Release 资产）、WarpBuilds/action-debugger（SSH 进 runner）
+#     sha 不可变，上游主干再怎么改都影响不到这里；升级时改 sha + 同步后面的版本注释
+#   - 第三方但无敏感权限的钉具体 tag（insightsengineering/disk-space-reclaimer@v1.1.2）
+#
 # 同一个工作流同时只允许一个运行：两次构建重叠时会抢同一个缓存 key，
 # 实测 2026-11-07 的三次构建里，两次和另一次重叠的都死在 runner 上（日志都没上传），
 # 独占那次正常。排队比并发安全。
@@ -361,7 +369,9 @@ jobs:
         scripts/check-files-overlay.sh
 
     - name: SSH 调试有效时间6h! 连接后输入q 输入exit即可退出，自动继续后续编译流程
-      uses: WarpBuilds/action-debugger@v2
+      # 钉 sha：这个 action 会往 runner 里开 SSH，而 runner 持有 GITHUB_TOKEN 和
+      # contents: write，是整条链路里权限最高的第三方组件，不能让上游主干改代码就生效。
+      uses: WarpBuilds/action-debugger@34d2917fee828844b66d2097f65b1d9df6ce303d  # v2
       if: ${{ inputs.ssh || contains(github.event.action, 'ssh') }}
 
     - name: make defconfig
@@ -572,7 +582,8 @@ jobs:
         pattern: OpenWrt_firmware_*
         path: artifacts
 
-    - name: 汇总并生成全量校验和
+    - name: 汇总并生成校验和
+      id: assemble
       if: steps.probe.outputs.count != '0'
       run: |
         mkdir -p out
@@ -581,9 +592,23 @@ jobs:
         find artifacts -type f -print0 | while IFS= read -r -d '' f; do
           cp -n "$f" "out/$(basename "$f")" || true
         done
+
         cd out
-        echo "===== 文件数：$(ls -1 | wc -l) ====="
+        DEVS=$(ls meta.*.txt 2>/dev/null | sed 's/^meta\.//; s/\.txt$//' | sort)
+        [ -n "$DEVS" ] || DEVS=""
+        echo "devs=$(echo $DEVS)" >> "$GITHUB_OUTPUT"
+        echo "===== 文件数：$(ls -1 | wc -l)，机型：$(echo $DEVS | wc -w) 个 ====="
         ls -lh | head -40
+
+        # 先给每个机型单独出份校验清单：一个 Release 里塞了 13 个机型时，
+        # 用户只关心自己那 9 个文件，不想在全量清单里翻。
+        for d in $DEVS; do
+          ls -1 | grep -E "[-.]${d}([-.]|$)" | grep -v '^sha256sums' \
+            | while IFS= read -r f; do sha256sum "$f"; done > "sha256sums.$d"
+          echo "  sha256sums.$d -> $(wc -l < "sha256sums.$d") 个文件"
+        done
+
+        # 再出全量：覆盖 out/ 下所有文件（含上面那些按机型的清单）
         sha256sum * > ../sha256sums
         mv ../sha256sums .
         echo "===== sha256sums 行数：$(wc -l < sha256sums) ====="
@@ -625,23 +650,56 @@ jobs:
           echo "$DEVS"
           echo '```'
           echo ""
-          echo "每个机型附带 \`config.<机型>.config\`（构建时实际使用的完整 .config）。"
-          echo "需要补装内核模块时用它作为基线，见 \`Build_kmods_msm8916\` 工作流。"
+          echo "固件文件名里带机型，例如 \`...-openstick-jz02v10-squashfs-sysupgrade.bin\`，"
+          echo "按文件名排序同一机型的会挨在一起。"
+          echo ""
+          echo "### 每个机型要下哪几个"
+          echo ""
+          cd out
+          for d in $DEVS; do
+            files=$(ls -1 | grep -E "[-.]${d}([-.]|\$)" | grep -v '^sha256sums' | sort)
+            echo "<details><summary><b>$d</b> — $(echo "$files" | wc -l) 个文件</summary>"
+            echo ""
+            echo '```'
+            echo "$files"
+            echo '```'
+            echo ""
+            echo "</details>"
+            echo ""
+          done
+          cd ..
+          echo "| 文件 | 用途 |"
+          echo "| --- | --- |"
+          echo "| \`*-squashfs-sysupgrade.bin\` | **日常升级用这个**（系统内 / Web 在线升级） |"
+          echo "| \`*-squashfs-system.img\` | 首次刷机，改名为 \`rootfs.img\` |"
+          echo "| \`*-squashfs-boot.img\` | 首次刷机，改名为 \`boot.img\` |"
+          echo "| \`*.manifest\` | 固件包清单 |"
+          echo "| \`config.<机型>.config\` | 构建时实际使用的完整 .config，编 kmod 时作基线 |"
+          echo "| \`*.buildinfo.<机型>\` / \`profiles.json.<机型>\` / \`meta.<机型>.txt\` | 构建输入快照，便于复现 |"
           echo ""
           echo "### 刷机"
           echo "- 首次刷机：\`*-system.img\` + \`*-boot.img\` 配仓库里的 flash.zip 线刷"
           echo "- 已在用本固件：直接升级 \`*-squashfs-sysupgrade.bin\`"
           echo ""
           echo "### 校验"
-          echo "\`sha256sums\` 覆盖本次发布的全部文件："
+          echo "- \`sha256sums\` — 本次发布的**全部**文件"
+          echo "- \`sha256sums.<机型>\` — 只要自己那个机型的文件"
           echo ""
           echo '```'
+          echo "# 全量"
           echo "sha256sum -c sha256sums"
+          echo ""
+          echo "# 只验自己机型"
+          echo "sha256sum -c sha256sums.jz02v10"
           echo '```'
+          echo ""
+          echo "### 补装内核模块"
+          echo ""
+          echo "需要 \`kmod-*\` 时跑 \`Build_kmods_msm8916\` 工作流，"
+          echo "\`release_tag\` 填本页的标签即可。它读这里附带的 \`config.<机型>.config\` 复现内核配置。"
           echo ""
           echo "### 主要插件"
-          cd out
-          for m in *.manifest; do
+          for m in out/*.manifest; do
             [ -f "$m" ] || continue
             grep -o 'luci-app-[a-zA-Z0-9_-]*' "$m" 2>/dev/null
           done | sort -u | sed 's/^/- /'
@@ -651,7 +709,8 @@ jobs:
 
     - name: 发布 Release
       if: steps.probe.outputs.count != '0' && steps.tag.outputs.status == 'success'
-      uses: ncipollo/release-action@v1
+      # 钉 sha：持有 contents: write，能改写仓库的 Release 资产
+      uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd  # v1.21.0
       with:
         tag: ${{ steps.tag.outputs.release_tag }}
         name: ${{ steps.tag.outputs.release_name }}
