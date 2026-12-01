@@ -296,6 +296,7 @@ ERROR: package/feeds/packages/rust [host] failed to build.
 本仓库的配置里所有 rust 相关包都是关闭的，这个 host 包用不上，所以构建时会由 `scripts/fix-rust-host.sh` 把它的 Makefile 换成占位文件，让这个目录下无事可做。
 
 - 脚本会先检查 `.config`：只要发现有 rust 相关包被启用（`shadowsocks-rust-*`、`rustdesk-*`、`python3-cryptography` 等），就**不替换**，只打告警，保持上游行为
+- 判断只看「实际选中的包」，会跳过 `*_INCLUDE_*` 这类 app 内部子开关。例如 passwall 本体关闭时，`CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Client=y` 只是一行残留，并不会选中任何 rust 包
 - 想恢复上游原始 Makefile：`git -C openwrt/feeds/packages checkout -- lang/rust/Makefile`，或重新 `./scripts/feeds update -a`
 
 如果你确实需要某个 rust 包，把 rust 的 `PKG_VERSION` 换成一个 `ci-artifacts` 里仍有产物的版本，或者接受源码编译 LLVM 的耗时。
