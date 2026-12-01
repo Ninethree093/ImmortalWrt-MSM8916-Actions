@@ -455,7 +455,8 @@ jobs:
         # 只扫 bin/packages 会漏掉全部 kmod —— 首次运行就漏了 141 个。
         RAW=0
         for f in $(find bin/packages bin/targets -type f \( -name '*.apk' -o -name '*.ipk' \) 2>/dev/null); do
-          cp -n "$f" "$DEST/" && RAW=$((RAW+1))
+          b="$DEST/$(basename "$f")"
+          if [ ! -e "$b" ] && cp "$f" "$b"; then RAW=$((RAW+1)); fi
         done
         echo "编译产出 $RAW 个包"
 
