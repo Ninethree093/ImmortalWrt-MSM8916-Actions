@@ -179,6 +179,12 @@ sha256sum -c sha256sums.jz02v10      # 只验自己机型
    > 三步准备不能省。`package/<目录>/compile` 只负责包本身，主机工具和内核的依赖只挂在 `make world` 的链上；直接调它会在 `staging_dir/host/bin/openssl` 报 127。而且 kmod 编译要用内核的 `Module.symvers` 算符号校验，内核必须真编，只 `prepare` 不够。
 4. 打包成 `kmods-<源码>-<机型>-<内核>-<时间>.tar.zst`，里面含 `packages/`、`COMPAT.txt`、`install.sh`
 
+   同目录还会给一份 `<同名>.sha256`。固件那次算的 `sha256sums` 不覆盖 kmod —— 它是事后追加到同一个 Release 的，所以单独出一份 tarball 校验和：
+
+   ```sh
+   sha256sum -c kmods-*.tar.zst.sha256
+   ```
+
 在设备上装：
 
 ```sh
