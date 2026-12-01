@@ -547,6 +547,11 @@ jobs:
         ls -lh "$NAME.tar.zst"
         cp kmods/COMPAT.txt "$NAME.COMPAT.txt"
 
+        # 固件那次算的 sha256sums 只覆盖它自己的固件文件；kmod 是事后追加到
+        # 同一个 Release 的，不在那份清单里。所以给 tarball 单独出一份校验和。
+        sha256sum "$NAME.tar.zst" > "$NAME.sha256"
+        cat "$NAME.sha256"
+
     - name: 上传构建产物（供直接下载）
       if: steps.collect.outputs.count != '0'
       uses: actions/upload-artifact@v7
@@ -555,6 +560,7 @@ jobs:
         path: |
           ${{ steps.pack.outputs.prefix }}-*.tar.zst
           ${{ steps.pack.outputs.prefix }}-*.COMPAT.txt
+          ${{ steps.pack.outputs.prefix }}-*.sha256
         if-no-files-found: error
 
     - name: 挂到目标 Release
@@ -570,6 +576,7 @@ jobs:
         artifacts: |
           ${{ steps.pack.outputs.prefix }}-*.tar.zst
           ${{ steps.pack.outputs.prefix }}-*.COMPAT.txt
+          ${{ steps.pack.outputs.prefix }}-*.sha256
         artifactErrorsFailBuild: false
 
     - name: 结果摘要
