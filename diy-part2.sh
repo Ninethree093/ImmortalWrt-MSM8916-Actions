@@ -94,27 +94,26 @@ EOF
 grep -q 'graph_child_address' include/image.mk && echo "FAIL: image.mk 未修复" || echo "OK: image.mk DTC 参数已修复"
 
 
-FW4_SRC=$GITHUB_WORKSPACE/scripts/msm89xx/package/network/config/firewall4/patches/001-firewall4-add-support-for-fullcone-nat.patch
+# firewall4 fullcone NAT
+#
+# 上游 immortalwrt（openwrt-25.12 与 master）本来就自带
+#   package/network/config/firewall4/patches/001-firewall4-add-support-for-fullcone-nat.patch
+# 所以本仓库不再提供自己的副本。以前的 scripts/msm89xx 里存了一份旧版
+# （关键行是 zone.dflags.helper = false，上游新版是 true），DIY_P1 会把它
+# 覆盖到源码树上，反而把上游较新的实现改回旧内容，之后还得 git checkout 还原。
+# 那份副本已删除，这里只负责确认树里确实有 fullcone 补丁。
+#
+# 2026-12 修正：原先这里用 grep "zone.dflags.helper = false;" 做校验，
+# 拿旧版补丁的字符串去匹配上游新版，必然不匹配，于是每次构建都打一条
+# "firewall4 patch verify: failed" 的假告警，看起来像 fullcone 丢了，其实没问题。
 FW4_PATCH=package/network/config/firewall4/patches/001-firewall4-add-support-for-fullcone-nat.patch
-FW4_VER=$(sed -n 's/^PKG_SOURCE_VERSION:=//p' package/network/config/firewall4/Makefile)
-echo "firewall4 pin: ${FW4_VER:-unknown}"
 
-if [ "$FW4_VER" = "bac1d656e09b48e542f860844fe91cbba82abae2" ]; then
-	if cp -f "$FW4_SRC" "$FW4_PATCH"; then
-		echo "firewall4: local fullcone patch applied"
-	else
-		echo "::error::firewall4: local patch missing at $FW4_SRC"
-	fi
+if [ -f "$FW4_PATCH" ] && grep -qi 'fullcone' "$FW4_PATCH"; then
+	echo "firewall4: 使用上游自带的 fullcone 补丁（$(grep -c '^+' "$FW4_PATCH" 2>/dev/null || echo '?') 行新增）"
 else
-	rm -f "$FW4_PATCH"
-	git checkout -- package/network/config/firewall4
-	echo "firewall4: pin changed, upstream patch restored"
-fi
-
-if grep -q "zone.dflags.helper = false;" "$FW4_PATCH" 2>/dev/null; then
-	echo "firewall4 patch verify: OK"
-else
-	echo "::warning::firewall4 patch verify: failed"
+	FW4_VER=$(sed -n 's/^PKG_SOURCE_VERSION:=//p' package/network/config/firewall4/Makefile 2>/dev/null)
+	echo "::warning::firewall4: 树里没有 fullcone 补丁（pin ${FW4_VER:-unknown}），本次固件不含 fullcone NAT，LuCI 里不会出现 fullcone 选项"
+	echo "           上游各分支此前都自带该补丁，若突然没有，多半是上游改动或删除，需要重新确认实现方式"
 fi
 
 
