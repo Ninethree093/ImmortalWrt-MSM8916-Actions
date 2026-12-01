@@ -141,6 +141,19 @@ sha256sum -c sha256sums.jz02v10      # 只验自己机型
 
 一次构建（包括 `device=all`）只发**一个** Release，13 个机型的文件平铺在同一页，靠文件名里的机型区分（排序后同机型的会挨在一起）。Release 正文用折叠块给每个机型单独列出「你要下哪几个文件」。
 
+### 什么时候才发 Release
+
+**只有全部机型都编译成功才发。** 任一机型失败，本次运行一个 Release 都不产生。
+
+发布前还有一道产物完整性校验，逐个机型检查：
+
+- `*-squashfs-sysupgrade.bin`、`*-squashfs-system.img`、`*-squashfs-boot.img`、`*.manifest` 必须存在且非空
+- `sysupgrade.bin` 体积必须大于 20 MB（msm8916 的固件在 100 MB 量级，低于这个数一定不是完整固件）
+
+任何一项不满足就中止发布并 `::error::` 指出缺哪个机型的哪个文件。
+
+> 之所以加这道校验：早期 `Organize files` 的条件只有 `!cancelled()`，而「未取消」包含「前面步骤失败」，于是 `make` 失败后这一步照样把 `bin/targets` 下的空目录标成成功传上去，最终发出一个只有 4 个元数据文件、**0 个固件**的 Release（2026-12-01 的 V33 就是这样）。现在上传和发布都挂在编译成功上，并且不信任 artifact 是否存在，只认真实文件与体积。
+
 构建过程中还会额外上传 `build-config-<机型>` artifact（含最终的 `.config` 和 `feeds.conf.default`），排查问题时用得上。
 
 ## 单独编译内核模块（刷机后补装 kmod）
