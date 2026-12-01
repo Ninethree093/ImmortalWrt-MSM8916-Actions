@@ -249,7 +249,7 @@ config/
 config/base.config               13 个机型共用的 .config
 config/devices/<机型>.config      每个机型 8 行增量
 diy-part1.sh                     打入 msm89xx target / package / toolchain，追加 feeds
-diy-part2.sh                     改默认 IP、主题、files-8916 覆盖、firewall4 fullcone 补丁
+diy-part2.sh                     改默认 IP、主题、files-8916 覆盖、校验 fullcone 补丁
 check-patches.sh                 编译前 backports 补丁预检
 scripts/build-config.sh          base.config + 机型 delta → .config
 scripts/check-files-overlay.sh   校验 files-8916：每个 init.d 脚本都有人 enable、引用名对得上
@@ -300,6 +300,18 @@ ERROR: package/feeds/packages/rust [host] failed to build.
 - 想恢复上游原始 Makefile：`git -C openwrt/feeds/packages checkout -- lang/rust/Makefile`，或重新 `./scripts/feeds update -a`
 
 如果你确实需要某个 rust 包，把 rust 的 `PKG_VERSION` 换成一个 `ci-artifacts` 里仍有产物的版本，或者接受源码编译 LLVM 的耗时。
+
+### fullcone NAT 由上游提供
+
+固件里的 fullcone NAT 支持来自 immortalwrt 自带的 `firewall4` 补丁，两条分支都有：
+
+```
+package/network/config/firewall4/patches/001-firewall4-add-support-for-fullcone-nat.patch
+```
+
+本仓库**不再提供自己的副本**。以前 `scripts/msm89xx/` 里存了一份旧版（关键行是 `zone.dflags.helper = false`，上游新版是 `true`），`diy-part1.sh` 会把它覆盖到源码树上，反而把上游较新的实现改回旧内容，之后还得 `git checkout` 还原。那份副本已删除，`diy-part2.sh` 只负责确认树里确实有 fullcone 补丁。
+
+> 顺带修掉一条假告警：原先的校验拿旧版的字符串 `zone.dflags.helper = false;` 去匹配上游新版补丁，必然不匹配，于是每次构建都打一条 `firewall4 patch verify: failed`，看起来像 fullcone 丢了。实际一直是好的。
 
 ## 刷机
 
