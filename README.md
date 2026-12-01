@@ -129,11 +129,17 @@ Release 正文包含编译时间、机型、版本类型（稳定版 / 快照版
 | `config.<机型>.config` | **构建时实际使用的完整 .config**，单独编译 kmod 时作基线 |
 | `meta.<机型>.txt` | 机型 / 源码 / 内核 / 提交号等一行一个字段，便于脚本解析 |
 
-校验和是整个 Release 一份 `sha256sums`，覆盖本次发布的全部文件：
+校验和有两级：
+
+- `sha256sums` —— 整个 Release 的全部文件
+- `sha256sums.<机型>` —— 只覆盖该机型自己的文件（一次编 13 个机型时文件有一百多个，只看自己那份就够）
 
 ```sh
-sha256sum -c sha256sums
+sha256sum -c sha256sums              # 全量
+sha256sum -c sha256sums.jz02v10      # 只验自己机型
 ```
+
+一次构建（包括 `device=all`）只发**一个** Release，13 个机型的文件平铺在同一页，靠文件名里的机型区分（排序后同机型的会挨在一起）。Release 正文用折叠块给每个机型单独列出「你要下哪几个文件」。
 
 构建过程中还会额外上传 `build-config-<机型>` artifact（含最终的 `.config` 和 `feeds.conf.default`），排查问题时用得上。
 
