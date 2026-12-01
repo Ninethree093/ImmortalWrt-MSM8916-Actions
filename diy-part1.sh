@@ -114,7 +114,7 @@ grep -E '^src-git' feeds.conf.default
 # 验证
 ls target/linux/msm89xx/Makefile package/kernel/mac80211/patches/ath/*wcn36xx* package/kernel/mac80211/ath.mk toolchain/musl/include/sys/glibc-types.h
 
-# OpenAppFilter
+# 额外插件：文件管理（luci-app-harbor-file）
 git clone --depth 1 https://github.com/destan19/luci-app-harbor-file.git package/harbor-file
 
 # turboacc
