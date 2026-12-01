@@ -38,12 +38,23 @@ if grep -q 'rust-host-neutralized' "$MK" 2>/dev/null; then
 	exit 0
 fi
 
-# 找出配置里有没有真的启用 rust 相关的东西
+# 找出配置里有没有真的选中 rust 相关的东西。
+#
+# 只看「实际被选中的包」。必须排除 *_INCLUDE_* 这类 app 内部的子开关：
+#   CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Client=y
+# 在 luci-app-passwall 本体关闭时只是一行残留（kconfig 不会清掉它），
+# 并不会选中任何 rust 包。真被选中时会出现独立的
+#   CONFIG_PACKAGE_shadowsocks-rust-sslocal=y
+# 所以查实际包符号就够了，比查 _INCLUDE_ 准。
 NEED=""
-for sym in $(grep -oE '^CONFIG_PACKAGE_[A-Za-z0-9_.+-]*[Rr]ust[A-Za-z0-9_.+-]*=y' "$CFG" | sed 's/^CONFIG_PACKAGE_//; s/=y$//'); do
-	NEED="$NEED $sym"
+for s in $(grep -oE '^CONFIG_PACKAGE_[A-Za-z0-9_.+-]+=y' "$CFG" | sed 's/^CONFIG_PACKAGE_//; s/=y$//'); do
+	case "$s" in
+	*_INCLUDE_*) continue ;;
+	esac
+	case "$s" in
+	*rust*|*Rust*|python3-cryptography) NEED="$NEED $s" ;;
+	esac
 done
-grep -qE '^CONFIG_PACKAGE_python3-cryptography=y' "$CFG" && NEED="$NEED python3-cryptography"
 NEED=$(echo "$NEED" | sed 's/^ *//; s/  */ /g')
 
 if [ -n "$NEED" ]; then
