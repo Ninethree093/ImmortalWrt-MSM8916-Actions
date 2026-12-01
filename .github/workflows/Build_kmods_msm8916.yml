@@ -379,6 +379,32 @@ jobs:
         echo "===== 编译目标 ====="
         for t in $TARGETS; do echo "  $t"; done
 
+    # package/kernel/linux/compile 只负责 kmod 包本身，不会自动拉主机工具和内核——
+    # 那一层依赖只存在于 make world 的链上。直接调它会在 staging_dir/host/bin/openssl
+    # 处报 127（首次运行就是这么挂的：private-key.pem Error 127、libdeflate-gzip 不存在）。
+    #
+    # 另外 kmod 编译需要内核的 Module.symvers 才能算符号校验，所以内核必须**真编**，
+    # 只 prepare 不够。三步按顺序来，缺一步后面必挂。
+    - name: 准备编译环境（主机工具 → 工具链 → 内核）
+      run: |
+        cd openwrt
+        for t in tools/install toolchain/install target/compile; do
+          echo "===== make $t ====="
+          if ! make -j$(nproc) "$t"; then
+            echo "::error::make $t 失败"
+            exit 1
+          fi
+        done
+        echo "===== 环境就绪 ====="
+        for b in openssl libdeflate-gzip; do
+          if [ -x "staging_dir/host/bin/$b" ]; then
+            echo "  ✓ staging_dir/host/bin/$b"
+          else
+            echo "::error::staging_dir/host/bin/$b 仍不存在"
+            exit 1
+          fi
+        done
+
     - name: 编译（只编包，不产固件）
       run: |
         cd openwrt

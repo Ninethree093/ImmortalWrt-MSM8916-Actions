@@ -174,7 +174,9 @@ sha256sum -c sha256sums.jz02v10      # 只验自己机型
 
 1. 从目标 Release 里下载 `config.<机型>.config` —— 它是固件构建时 `defconfig` 之后的完整配置，能精确复现内核配置
 2. 用同一个分支/tag 克隆源码，跑同一套 target 覆盖、feeds 钉版
-3. 只 `make package/<目录>/compile`，不产固件
+3. 先 `make tools/install toolchain/install target/compile`，再 `make package/<目录>/compile`，不产固件
+
+   > 三步准备不能省。`package/<目录>/compile` 只负责包本身，主机工具和内核的依赖只挂在 `make world` 的链上；直接调它会在 `staging_dir/host/bin/openssl` 报 127。而且 kmod 编译要用内核的 `Module.symvers` 算符号校验，内核必须真编，只 `prepare` 不够。
 4. 打包成 `kmods-<源码>-<机型>-<内核>-<时间>.tar.zst`，里面含 `packages/`、`COMPAT.txt`、`install.sh`
 
 在设备上装：
