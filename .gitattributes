@@ -1,0 +1,18 @@
+# 仓库里统一存 LF。
+#
+# 起因：Windows 上 core.autocrlf=true 时，检出会得到 CRLF，文本对比工具会把整个文件
+# 报成「全部改动」，排查配置差异时很容易被误导（2026-12 就吃过一次）。
+# shell 脚本以 CRLF 入库还会在 Linux runner 上报 "bad interpreter"。
+#
+# 显式声明之后，不论谁在什么平台上提交，入库换行都是 LF。
+
+* text=auto eol=lf
+
+# 二进制，别做换行转换
+*.zip binary
+*.zst binary
+*.bin binary
+*.mbn binary
+*.img binary
+*.png binary
+*.jpg binary

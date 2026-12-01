@@ -28,10 +28,13 @@ for feat in audio-support video-support input-support dvb-support scanner-suppor
 	done
 done
 
-# DbusSmsForwardCPlus
-git clone https://github.com/lkiuyu/DbusSmsForwardCPlus package/DbusSmsForwardCPlus
+# DbusSmsForwardCPlus（短信转发）
+git clone --depth 1 https://github.com/lkiuyu/DbusSmsForwardCPlus package/DbusSmsForwardCPlus
 
 # 北大源
+# 注意 files/ 只能用一次 cp -r：目标已存在时会变成 files/files-8916 嵌套，
+# 所以先删再拷，保证每次构建结果一致。
+rm -rf "$GITHUB_WORKSPACE/openwrt/files"
 cp -r "$GITHUB_WORKSPACE/scripts/files-8916" "$GITHUB_WORKSPACE/openwrt/files"
 ls -R "$GITHUB_WORKSPACE/openwrt/files"
 
