@@ -51,7 +51,6 @@ on:
 
 
 env:
-  ALL_DEVICES: "jz02v10 ufi001c ufi001b ufi103s qrzl903 w001 ufi003 uz801 mf32 mf601 wf2 sp970v11 sp970v10"
   REPO_URL: https://github.com/immortalwrt/immortalwrt
   # 实际用的分支/tag 由下面的「选择并校验源码」步骤决定（可被 workflow_dispatch 覆盖）
   REPO_BRANCH: master
@@ -74,18 +73,22 @@ jobs:
       list: ${{ steps.gen.outputs.list }}
     steps:
       - name: Checkout
-        uses: actions/checkout@main
+        uses: actions/checkout@v7
 
       - name: 解析要编译的机型
         id: gen
         run: |
-          # 只有下拉：all = 全部 13 个机型，否则编选中的那个
+          # 机型清单直接从 config/devices/ 派生，不再维护一份 ALL_DEVICES，
+          # 避免「加了机型文件但忘了改 env」这种漂移。
+          ALL=$(ls config/devices/*.config 2>/dev/null | xargs -n1 basename | sed 's/\.config$//' | sort)
+          [ -n "$ALL" ] || { echo "::error::config/devices/ 下没有任何机型配置"; exit 1; }
+
           SEL="${{ inputs.device }}"
           [ -n "$SEL" ] || SEL="all"
 
           if [ "$SEL" = "all" ]; then
-            LIST="$ALL_DEVICES"
-            echo "选择: 全部机型"
+            LIST="$ALL"
+            echo "选择: 全部机型（$(echo $ALL | wc -w) 个）"
           else
             LIST="$SEL"
             echo "选择: $SEL"
@@ -93,19 +96,16 @@ jobs:
 
           OUT=""
           for d in $LIST; do
-            if [ ! -f "config/$d.config" ]; then
-              echo "::error::没有 config/$d.config，可选机型如下："
-              ls config/*.config | sed 's#config/##; s#\.config##; s#^#  - #'
+            if [ ! -f "config/devices/$d.config" ]; then
+              echo "::error::没有 config/devices/$d.config，可选机型如下："
+              for a in $ALL; do echo "  - $a"; done
               exit 1
             fi
             case " $OUT " in *" $d "*) continue ;; esac
             OUT="$OUT $d"
           done
           OUT="${OUT# }"
-          if [ -z "$OUT" ]; then
-            echo "::error::没有解析出任何机型"
-            exit 1
-          fi
+          [ -n "$OUT" ] || { echo "::error::没有解析出任何机型"; exit 1; }
 
           COUNT=$(echo "$OUT" | wc -w)
           JSON=$(printf '%s\n' $OUT | sed 's/^/"/; s/$/"/' | tr '\n' ',')
@@ -117,24 +117,25 @@ jobs:
   build:
     needs: setup
     runs-on: ubuntu-24.04
-    # 正常一次全量编译 1.5~2 小时；给个上限，免得 runner 卡死时白占 6 小时（GitHub 默认上限）
-    timeout-minutes: 300
+    # 正常一次全量编译 1.5~2 小时；失败回退到 -j8 V=s 会更久，给到 5h50m（GitHub 上限 6h）
+    timeout-minutes: 350
     permissions:
        contents: write
        actions: write
-       
     strategy:
       fail-fast: false
       matrix:
         device: ${{ fromJSON(needs.setup.outputs.devices) }}
     steps:
-   
+
     - name: Checkout
-      uses: actions/checkout@main
-      
-    - name: 记录当前编译型号
+      uses: actions/checkout@v7
+
+    # 秒级前置校验，放在最前面：覆盖层写错了不值得等两小时才发现
+    - name: 校验 files-8916 覆盖层
       run: |
-        echo "CONFIG_FILE=config/${{ matrix.device }}.config" >> $GITHUB_ENV
+        chmod +x ./scripts/check-files-overlay.sh
+        ./scripts/check-files-overlay.sh
 
     - name: 选择并校验源码
       run: |
@@ -181,7 +182,7 @@ jobs:
       run: |
         chmod 755 ./scripts/show_hardware_info.sh
         ./scripts/show_hardware_info.sh
-  
+
     - name: Free Disk Space (Ubuntu)
       uses: insightsengineering/disk-space-reclaimer@v1.1.2
       with:
@@ -192,12 +193,16 @@ jobs:
         swap-storage: false
         docker-images: false
         tools-cache: true
-        
+
     - name: Initialization environment
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
-        sudo -E apt-get -y update && sudo -E apt-get -y install --no-install-recommends $(curl -fsSL https://raw.githubusercontent.com/xuxin1955/depend_ubuntu2204_openwrt/refs/heads/main/depend_ubuntu2204_openwrt)
+        # 依赖清单内置在仓库里（scripts/deps-ubuntu.txt），不再 curl 远程文件当包名执行
+        DEPS=$(grep -vE '^[[:space:]]*(#|$)' scripts/deps-ubuntu.txt | tr '\n' ' ')
+        echo "将安装 $(echo $DEPS | wc -w) 个依赖包"
+        sudo -E apt-get -y update
+        sudo -E apt-get -y install --no-install-recommends $DEPS
 
     - name: Cache mkbootimg deb
       uses: actions/cache@v5
@@ -236,14 +241,10 @@ jobs:
         sudo chmod 777 /mnt
         df -hT
 
-
-        
     - name: Ensure Python build tools
       run: |
         python3 -m pip install --upgrade pip setuptools wheel
         python3 -m pip install Unidecode
-
-
 
     - name: Clone source code
       working-directory: /mnt
@@ -258,7 +259,7 @@ jobs:
 
     # 必须在 DIY_P1 之前：DIY_P1 会把 msm89xx target 的 target/linux/generic/kernel-7.3 拷进来，
     # 之后就分不清哪些内核是分支原生的、哪些是 target 自带的。
-    # 不再提供手动内核选项：永远用分支/tag 自带的内核（master=6.18、25.12=6.12、24.10=6.6）。
+    # 不再提供手动内核选项：永远用分支/tag 自带的内核（master=6.18、25.12=6.12）。
     - name: 解析内核版本（用源码自带）
       id: kver
       working-directory: /mnt/openwrt
@@ -310,16 +311,15 @@ jobs:
           echo "✅ 内核 $KP 的版本/哈希文件存在"
         else
           echo "::error::找不到 kernel-$KP 的版本/哈希文件，make 阶段会报 Missing kernel version。"
-          echo "::error::请在上面的 kernel 输入框里填上面列出的某个版本后重跑。"
+          echo "::error::请改用源码自带的内核版本后重跑。"
           exit 1
         fi
 
-     
     - name: Update feeds
       run: |
         cd openwrt
         ./scripts/feeds update -a
-        
+
         echo "📌 Local packages feed:"
         git -C feeds/packages log -1 --format="%H %ci %s"
 
@@ -333,30 +333,42 @@ jobs:
       run: |
         cd openwrt
         ./scripts/feeds install -a -f
-        
+
     - name: remove warning
       run: |
         chmod 755 $GITHUB_WORKSPACE/scripts/diy-part.sh
         $GITHUB_WORKSPACE/scripts/diy-part.sh
 
+    # 机型配置 = config/base.config（13 个机型共用）+ config/devices/<机型>.config（8 行增量）。
+    # 拼接顺序不能反：kconfig 后出现的赋值覆盖先出现的。
+    - name: 生成机型 .config
+      run: |
+        chmod +x scripts/build-config.sh
+        scripts/build-config.sh "${{ matrix.device }}" openwrt/.config
+        echo "--- 机型相关项 ---"
+        grep -E '^CONFIG_TARGET_(PROFILE|msm89xx_msm8916_DEVICE)' openwrt/.config
+
     - name: Load custom DIY_P2_SH
       run: |
-        [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
         chmod +x $DIY_P2_SH
         cd openwrt
         $GITHUB_WORKSPACE/$DIY_P2_SH
-        
-        
+
+    # 放在 DIY_P2 之后：DIY_P2 会把 files-8916 覆盖层拷进 openwrt/files
+    - name: 校验固件覆盖层文件
+      run: |
+        chmod +x scripts/check-files-overlay.sh
+        scripts/check-files-overlay.sh
+
     - name: SSH 调试有效时间6h! 连接后输入q 输入exit即可退出，自动继续后续编译流程
-      uses: WarpBuilds/action-debugger@master
+      uses: WarpBuilds/action-debugger@v2
       if: ${{ inputs.ssh || contains(github.event.action, 'ssh') }}
-      
-      
+
     - name: make defconfig
       run: |
         cd openwrt
         make defconfig V=s
-        
+
     - name: Cache ccache
       uses: actions/cache@v5
       with:
@@ -382,8 +394,7 @@ jobs:
        ccache -o compiler_check=content
        ccache -o sloppiness=file_stat_matches,include_file_ctime,include_file_mtime,time_macros,pch_defines
        ccache -p | grep -E "max_size|cache_dir"
- 
-             
+
     - name: 查看 openwrt 目录并校验配置
       run: |
         ls -la openwrt/ | head -30
@@ -393,21 +404,21 @@ jobs:
         grep -E '^CONFIG_TARGET_(BOARD|SUBTARGET|PROFILE)=' openwrt/.config || true
         if ! grep -q '^CONFIG_TARGET_msm89xx=y' openwrt/.config; then
           echo "::error::defconfig 之后 .config 里没有 CONFIG_TARGET_msm89xx=y，说明分支 $REPO_BRANCH 与 msm89xx target 不匹配（目标被裁掉了）。"
-          echo "::error::请确认内核版本是否填对，或改用 master 分支重试。"
+          echo "::error::请改用 master 分支重试。"
           exit 1
         fi
         echo "✅ .config 仍是 msm89xx 目标"
 
- 
+    # 这份 .config 会作为 Release 资产一起发布，单独编译 kmod 时用它精确复现构建环境。
     - name: 自动上传最新源码生成.config编译配置
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@v7
       with:
-       name: build-config
+       name: build-config-${{ matrix.device }}
        path: |
          ${{ github.workspace }}/openwrt/.config
          ${{ github.workspace }}/openwrt/feeds.conf.default
        include-hidden-files: true
-       
+
     # 不再缓存 openwrt/dl：这份缓存有 2.7 GB，只省下约 7 分钟下载，
     # 但每次都要恢复+保存，还出现过同一个 key 存了两份（2222MB 和 2700MB），
     # 白白吃掉 4.9 GB 配额并让缓存总数逼近 10 GB 上限。直接每次重新下载更稳。
@@ -426,22 +437,20 @@ jobs:
         fi
         df -h . || true
       shell: bash
-      
-      
+
     - name: 补丁应用预检
       run: |
          cd openwrt
          bash $GITHUB_WORKSPACE/check-patches.sh
 
-    
     - name: make -j$(nproc)
       id: compile
       run: |
         cd openwrt
-        
+
         echo "===== ccache BEFORE ====="
         ccache --show-stats
-        
+
         echo -e "$(nproc) thread compile"
 
         set +e
@@ -472,11 +481,12 @@ jobs:
       run: df -hT
 
     - name: Upload bin directory
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@v7
       if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
       with:
         name: OpenWrt_bin_${{ env.REPO_BRANCH }}_${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: openwrt/bin
+
     - name: Organize files
       id: organize
       if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
@@ -485,90 +495,176 @@ jobs:
         rm -rf packages
         echo "FIRMWARE=$PWD" >> $GITHUB_ENV
         echo "status=success" >> $GITHUB_OUTPUT
-        
-    - name: Prefix common
+
+    # 以前是「非 jz02v10 机型直接删掉这 5 个元数据文件」，为的是避开 13 个 job 写同名文件互相覆盖。
+    # 代价是全机型发布时 sha256sums / config.buildinfo 只描述 jz02v10，其余机型没有校验和。
+    # 现在统一加机型后缀保留，再由 publish 汇总生成一份全量的 sha256sums。
+    - name: 元数据加机型后缀
+      id: meta
       if: steps.organize.outputs.status == 'success'
       run: |
-        cd ${{ env.FIRMWARE }}
-
-        if [ "${{ matrix.device }}" != "jz02v10" ]; then
-          rm -f config.buildinfo \
-                feeds.buildinfo \
-                profiles.json \
-                sha256sums \
-                version.buildinfo
+        cd "$FIRMWARE"
+        DEV="${{ matrix.device }}"
+        for f in config.buildinfo feeds.buildinfo version.buildinfo profiles.json; do
+          if [ -f "$f" ]; then mv "$f" "$f.$DEV"; echo "  $f -> $f.$DEV"; fi
+        done
+        # 每个机型的完整 .config，供「单独编译 kmod」时精确复现
+        if [ -f "$GITHUB_WORKSPACE/openwrt/.config" ]; then
+          cp "$GITHUB_WORKSPACE/openwrt/.config" "config.$DEV.config"
+          echo "  config.$DEV.config"
+        else
+          echo "::warning::找不到 openwrt/.config，无法附带构建配置"
         fi
-      shell: bash
+        # 单机型的 sha256sums 交给 publish 统一生成全量版本
+        rm -f sha256sums
+        # 构建元信息，publish 用来写 Release 说明
+        {
+          echo "device=$DEV"
+          echo "source=$REPO_BRANCH"
+          echo "kernel=$KERNEL_PATCHVER"
+          echo "run=${{ github.run_number }}"
+          echo "commit=${{ github.sha }}"
+          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        } > "meta.$DEV.txt"
+        cat "meta.$DEV.txt"
+        ls -lh
 
     - name: Upload firmware directory
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@v7
       if: steps.organize.outputs.status == 'success' && !cancelled()
       with:
-        name: OpenWrt_firmware_${{ env.REPO_BRANCH }}_${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+        name: OpenWrt_firmware_${{ matrix.device }}
         path: ${{ env.FIRMWARE }}
 
-    - name: Generate release tag
-      id: tag
-      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+  # 所有机型都编完之后统一发布。
+  # 以前是 13 个 job 各自调 release-action 抢同一个 tag，能不能全传上去看运气；
+  # 现在构建 job 只上传 artifact，由这一个 job 汇总、算全量校验和、发一次 Release。
+  publish:
+    needs: [setup, build]
+    if: always() && needs.setup.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+      actions: write
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: 检查有没有可发布的产物
+      id: probe
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
-        # 分支名进 tag 前把 / 换成 -
-        BR_TAG="${REPO_BRANCH//\//-}"
+        N=$(curl -s -H "Authorization: token $GITHUB_TOKEN" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100" \
+            | jq '[.artifacts[] | select(.name | startswith("OpenWrt_firmware_"))] | length')
+        echo "count=$N" >> "$GITHUB_OUTPUT"
+        echo "本次运行有 $N 个机型产物"
+        if [ "$N" -eq 0 ]; then
+          echo "::warning::没有任何机型编译成功，跳过发布"
+        fi
+
+    - name: 下载全部机型产物
+      if: steps.probe.outputs.count != '0'
+      uses: actions/download-artifact@v7
+      with:
+        pattern: OpenWrt_firmware_*
+        path: artifacts
+
+    - name: 汇总并生成全量校验和
+      if: steps.probe.outputs.count != '0'
+      run: |
+        mkdir -p out
+        # 各机型固件文件名自带机型，元数据已加机型后缀，理论上不会重名；
+        # 用 -n 兜底，避免重试产生的重复 artifact 互相覆盖。
+        find artifacts -type f -print0 | while IFS= read -r -d '' f; do
+          cp -n "$f" "out/$(basename "$f")" || true
+        done
+        cd out
+        echo "===== 文件数：$(ls -1 | wc -l) ====="
+        ls -lh | head -40
+        sha256sum * > ../sha256sums
+        mv ../sha256sums .
+        echo "===== sha256sums 行数：$(wc -l < sha256sums) ====="
+
+    - name: 生成 Release 说明
+      id: tag
+      if: steps.probe.outputs.count != '0'
+      run: |
+        BR="${{ inputs.source }}"
+        [ -n "$BR" ] || BR="master"
+        BR_TAG="${BR//\//-}"
+
         echo "release_tag=MSM8916-${BR_TAG}-$(date +%Y.%m.%d)-V${{ github.run_number }}" >> $GITHUB_OUTPUT
         echo "release_name=MSM8916-${BR_TAG}-$(date +%Y.%m.%d-%H%M)" >> $GITHUB_OUTPUT
 
         # tag 构建 = 正式版，分支构建 = 快照
-        case "$REPO_BRANCH" in
-          v[0-9]*) KIND="稳定版 ${REPO_BRANCH#v}" ;;
-          *)       KIND="快照版 ${REPO_BRANCH}" ;;
+        case "$BR" in
+          v[0-9]*) KIND="稳定版 ${BR#v}" ;;
+          *)       KIND="快照版 ${BR}" ;;
         esac
 
+        # 实际产出的机型与内核，全部从 meta.<device>.txt 读
+        DEVS=$(cd out && ls meta.*.txt 2>/dev/null | sed 's/^meta\.//; s/\.txt$//' | sort)
+        KVER=$(cd out && cat meta.*.txt 2>/dev/null | sed -n 's/^kernel=//p' | sort -u | tr '\n' ' ')
+
         {
-        echo "## 高通 8916 系列 immortalwrt"
-        echo ""
-        echo "- 编译时间: $(date +'%Y-%m-%d %H:%M:%S')"
-        echo "- 编译机型: ${{ needs.setup.outputs.list }}"
-        echo "- 版本: $KIND"
-        echo "- 源码: ${REPO_URL} @ ${REPO_BRANCH}"
-        echo "- 内核: ${KERNEL_PATCHVER}"
-        echo "- 管理地址: 192.168.10.1"
-        echo "- 默认用户 root，默认密码为空"
-        echo ""
-        echo "### 刷机"
-        echo "- 首次刷机：system.img + boot.img 配仓库里的 flash.zip 线刷"
-        echo "- 已在用本固件：直接升级 *-squashfs-sysupgrade.bin"
-        echo ""
-        echo "### 主要插件"
-        grep -h "luci-app-" ${{ env.FIRMWARE }}/*.manifest 2>/dev/null | awk -F':' '{print $NF}' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -oP 'luci-app-[a-zA-Z0-9_-]+' | sort -u | sed 's/^/- /'
+          echo "## 高通 8916 系列 immortalwrt"
+          echo ""
+          echo "- 编译时间: $(date +'%Y-%m-%d %H:%M:%S')"
+          echo "- 版本: $KIND"
+          echo "- 源码: https://github.com/immortalwrt/immortalwrt @ ${BR}"
+          echo "- 内核: ${KVER:-unknown}"
+          echo "- 管理地址: 192.168.10.1"
+          echo "- 默认用户 root，默认密码为空"
+          echo ""
+          echo "### 本次机型（$(echo $DEVS | wc -w) 个）"
+          echo ""
+          echo '```'
+          echo "$DEVS"
+          echo '```'
+          echo ""
+          echo "每个机型附带 \`config.<机型>.config\`（构建时实际使用的完整 .config）。"
+          echo "需要补装内核模块时用它作为基线，见 \`Build_kmods_msm8916\` 工作流。"
+          echo ""
+          echo "### 刷机"
+          echo "- 首次刷机：\`*-system.img\` + \`*-boot.img\` 配仓库里的 flash.zip 线刷"
+          echo "- 已在用本固件：直接升级 \`*-squashfs-sysupgrade.bin\`"
+          echo ""
+          echo "### 校验"
+          echo "\`sha256sums\` 覆盖本次发布的全部文件："
+          echo ""
+          echo '```'
+          echo "sha256sum -c sha256sums"
+          echo '```'
+          echo ""
+          echo "### 主要插件"
+          cd out
+          for m in *.manifest; do
+            [ -f "$m" ] || continue
+            grep -o 'luci-app-[a-zA-Z0-9_-]*' "$m" 2>/dev/null
+          done | sort -u | sed 's/^/- /'
         } > release.txt
+        cat release.txt
         echo "status=success" >> $GITHUB_OUTPUT
 
- 
-    - name: Generate file list
-      if: env.UPLOAD_RELEASE == 'true' && steps.organize.outputs.status == 'success'
-      run: |
-        find ${{ env.FIRMWARE }} -type f > file_list.txt
-        echo "Collected files:"
-        cat file_list.txt
-        test -s file_list.txt || { echo "::error::No firmware files found"; exit 1; }
-
-
-
-    - name: Upload firmware to release
-      if: env.UPLOAD_RELEASE == 'true' && steps.organize.outputs.status == 'success'
-      uses: ncipollo/release-action@main
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    - name: 发布 Release
+      if: steps.probe.outputs.count != '0' && steps.tag.outputs.status == 'success'
+      uses: ncipollo/release-action@v1
       with:
         tag: ${{ steps.tag.outputs.release_tag }}
         name: ${{ steps.tag.outputs.release_name }}
         bodyFile: release.txt
-        artifacts: ${{ env.FIRMWARE }}/**/*
+        artifacts: out/**/*
         artifactErrorsFailBuild: false
         allowUpdates: true
+        replacesArtifacts: true
         draft: false
         prerelease: false
 
-
+    # 删除旧 run 和旧 ccache 以前写在每个机型 job 里，13 个 job 并发打同一个 API，
+    # 各自按 per_page=100 的窗口算「哪些该删」，既浪费又容易互相踩。放到这里只跑一次。
     - name: Delete old workflow runs via GitHub API
       if: always()
       env:
@@ -593,14 +689,14 @@ jobs:
         else
           echo "$DEL_IDS" | while read run_id; do
             echo "Deleting run $run_id"
-            curl -X DELETE -H "Authorization: token $GITHUB_TOKEN" \
+            curl -s -X DELETE -H "Authorization: token $GITHUB_TOKEN" \
               "https://api.github.com/repos/${{ github.repository }}/actions/runs/$run_id"
           done
         fi
 
     # ccache 的 key 带 run_id，所以每次构建都会新增一份（约 0.4~0.8 GB），
     # 不清理的话很快撞上仓库 10 GB 缓存上限，导致旧缓存被随机淘汰。
-    # 这里每次构建后只保留最新 3 份 ccache。
+    # 固件缓存和 kmod 缓存分开计数，避免 kmod 把又小又贵的固件缓存挤掉。
     - name: 清理旧 ccache 缓存
       if: always()
       env:
@@ -609,21 +705,22 @@ jobs:
       run: |
         CACHES=$(curl -s -H "Authorization: token $GITHUB_TOKEN" \
           "https://api.github.com/repos/${{ github.repository }}/actions/caches?per_page=100")
-        DEL_IDS=$(echo "$CACHES" | jq -r --argjson keep "$KEEP_CCACHE" '
-          [.actions_caches[]
-            | select(.key | startswith("ccache-msm8916-"))
-            | {id, created_at}]
-          | sort_by(.created_at)
-          | .[:-$keep]
-          | .[].id
-        ' 2>/dev/null || true)
-        if [[ -z "$DEL_IDS" ]]; then
-          echo "ccache 缓存无需清理"
-        else
-          echo "$DEL_IDS" | while read cid; do
-            echo "删除 ccache 缓存 $cid"
-            curl -s -X DELETE -H "Authorization: token $GITHUB_TOKEN" \
-              "https://api.github.com/repos/${{ github.repository }}/actions/caches/$cid"
-          done
-        fi
-        
+        for PREFIX in "ccache-msm8916-" "kmod-ccache-msm8916-"; do
+          DEL_IDS=$(echo "$CACHES" | jq -r --argjson keep "$KEEP_CCACHE" --arg p "$PREFIX" '
+            [.actions_caches[]
+              | select(.key | startswith($p))
+              | {id, created_at}]
+            | sort_by(.created_at)
+            | .[:-$keep]
+            | .[].id
+          ' 2>/dev/null || true)
+          if [[ -z "$DEL_IDS" ]]; then
+            echo "前缀 $PREFIX：无需清理"
+          else
+            echo "$DEL_IDS" | while read cid; do
+              echo "删除缓存 $cid（$PREFIX）"
+              curl -s -X DELETE -H "Authorization: token $GITHUB_TOKEN" \
+                "https://api.github.com/repos/${{ github.repository }}/actions/caches/$cid"
+            done
+          fi
+        done
