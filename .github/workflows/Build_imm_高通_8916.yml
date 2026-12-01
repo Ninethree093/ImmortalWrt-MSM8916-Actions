@@ -505,12 +505,30 @@ jobs:
         name: OpenWrt_bin_${{ env.REPO_BRANCH }}_${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: openwrt/bin
 
+    # 必须挂在编译成功上。以前这里只写了 !cancelled()，而「未取消」包含「前面步骤失败」，
+    # 于是 make 挂了这一步照样把 bin/targets 下的空目录标成 success 传上去，
+    # publish 就发了个只有元数据、0 个固件的 Release（#33 就是这么来的）。
     - name: Organize files
       id: organize
-      if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+      if: steps.compile.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true'
       run: |
         cd openwrt/bin/targets/*/*
         rm -rf packages
+
+        # 再自证一次：三个固件镜像和 manifest 必须都在且非空，否则宁可失败也不发。
+        DEV="${{ matrix.device }}"
+        miss=0
+        for pat in '*-squashfs-sysupgrade.bin' '*-squashfs-system.img' '*-squashfs-boot.img' '*.manifest'; do
+          n=$(find . -maxdepth 1 -name "$pat" -size +0c | wc -l)
+          if [ "$n" -eq 0 ]; then
+            echo "::error::$DEV 缺少 $pat（或文件为空），不视为编译完成"
+            miss=$((miss+1))
+          else
+            echo "  ✓ $pat"
+          fi
+        done
+        [ "$miss" -eq 0 ] || exit 1
+
         echo "FIRMWARE=$PWD" >> $GITHUB_ENV
         echo "status=success" >> $GITHUB_OUTPUT
 
@@ -549,7 +567,7 @@ jobs:
 
     - name: Upload firmware directory
       uses: actions/upload-artifact@v7
-      if: steps.organize.outputs.status == 'success' && !cancelled()
+      if: steps.compile.outputs.status == 'success' && steps.organize.outputs.status == 'success'
       with:
         name: OpenWrt_firmware_${{ matrix.device }}
         path: ${{ env.FIRMWARE }}
@@ -557,9 +575,13 @@ jobs:
   # 所有机型都编完之后统一发布。
   # 以前是 13 个 job 各自调 release-action 抢同一个 tag，能不能全传上去看运气；
   # 现在构建 job 只上传 artifact，由这一个 job 汇总、算全量校验和、发一次 Release。
+  #
+  # 发布前提：**所有**机型都编译成功。任一机型失败就整个不发布。
+  # matrix 用了 fail-fast: false，所以 needs.build.result 为 failure
+  # 当且仅当至少有一个机型失败；缺机型却照发，等于给用户一个看起来完整其实残缺的 Release。
   publish:
     needs: [setup, build]
-    if: always() && needs.setup.result == 'success'
+    if: needs.build.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -569,30 +591,54 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v7
 
-    - name: 检查有没有可发布的产物
-      id: probe
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        N=$(curl -s -H "Authorization: token $GITHUB_TOKEN" \
-              "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100" \
-            | jq '[.artifacts[] | select(.name | startswith("OpenWrt_firmware_"))] | length')
-        echo "count=$N" >> "$GITHUB_OUTPUT"
-        echo "本次运行有 $N 个机型产物"
-        if [ "$N" -eq 0 ]; then
-          echo "::warning::没有任何机型编译成功，跳过发布"
-        fi
-
     - name: 下载全部机型产物
-      if: steps.probe.outputs.count != '0'
       uses: actions/download-artifact@v7
       with:
         pattern: OpenWrt_firmware_*
         path: artifacts
 
+    # 不只看 artifact 在不在，而是逐个机型核对「像样的固件」是否齐全。
+    # 0 字节的 sysupgrade.bin 也能让 artifact 存在，所以必须查文件、查体积。
+    - name: 校验产物完整性
+      run: |
+        EXPECTED="${{ needs.setup.outputs.list }}"
+        echo "期望机型（$(echo $EXPECTED | wc -w) 个）: $EXPECTED"
+        fail=0
+
+        for d in $EXPECTED; do
+          dir="artifacts/OpenWrt_firmware_$d"
+          if [ ! -d "$dir" ]; then
+            echo "::error::缺少机型 $d 的产物目录"
+            fail=$((fail+1)); continue
+          fi
+
+          for pat in '*-squashfs-sysupgrade.bin' '*-squashfs-system.img' '*-squashfs-boot.img' '*.manifest'; do
+            n=$(find "$dir" -maxdepth 1 -name "$pat" -size +0c | wc -l)
+            if [ "$n" -eq 0 ]; then
+              echo "::error::$d 缺少 $pat（或文件为空）"
+              fail=$((fail+1))
+            fi
+          done
+
+          # 体积下限：msm8916 的 sysupgrade 在 100MB 量级，低于 20MB 一定不是完整固件
+          sz=$(find "$dir" -maxdepth 1 -name '*-squashfs-sysupgrade.bin' -printf '%s\n' 2>/dev/null | sort -n | tail -1)
+          sz=${sz:-0}
+          if [ "$sz" -lt 20000000 ]; then
+            echo "::error::$d 的 sysupgrade.bin 只有 $sz 字节，不像编译完成的固件"
+            fail=$((fail+1))
+          else
+            echo "  ✓ $d  sysupgrade=$(numfmt --to=iec "$sz")"
+          fi
+        done
+
+        if [ "$fail" -gt 0 ]; then
+          echo "::error::产物不完整（$fail 项），不发布 Release"
+          exit 1
+        fi
+        echo "✅ $(echo $EXPECTED | wc -w) 个机型的产物都完整"
+
     - name: 汇总并生成校验和
       id: assemble
-      if: steps.probe.outputs.count != '0'
       run: |
         mkdir -p out
         # 各机型固件文件名自带机型，元数据已加机型后缀，理论上不会重名；
@@ -623,7 +669,6 @@ jobs:
 
     - name: 生成 Release 说明
       id: tag
-      if: steps.probe.outputs.count != '0'
       run: |
         BR="${{ inputs.source }}"
         [ -n "$BR" ] || BR="master"
@@ -716,7 +761,7 @@ jobs:
         echo "status=success" >> $GITHUB_OUTPUT
 
     - name: 发布 Release
-      if: steps.probe.outputs.count != '0' && steps.tag.outputs.status == 'success'
+      if: steps.tag.outputs.status == 'success'
       # 钉 sha：持有 contents: write，能改写仓库的 Release 资产
       uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd  # v1.21.0
       with:
@@ -730,6 +775,16 @@ jobs:
         draft: false
         prerelease: false
 
+  # 清理与发布解耦：即使因为构建失败而没有发布，旧 run 和旧 ccache 也要照常清。
+  # 这两步以前挂在 publish 里，publish 一旦跳过就永远不清，缓存会顶到 10 GB 上限。
+  cleanup:
+    needs: [setup]
+    if: always() && needs.setup.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: write
+    steps:
     # 删除旧 run 和旧 ccache 以前写在每个机型 job 里，13 个 job 并发打同一个 API，
     # 各自按 per_page=100 的窗口算「哪些该删」，既浪费又容易互相踩。放到这里只跑一次。
     - name: Delete old workflow runs via GitHub API
