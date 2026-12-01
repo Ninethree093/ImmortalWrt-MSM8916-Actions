@@ -1,0 +1,540 @@
+name: Build_kmods_msm8916
+
+# 单独编译内核模块 / 额外软件包，产物挂到「已经发布的那个固件 Release」上。
+#
+# 为什么需要这个：
+#   msm89xx 是项目自带的 target，上游不发布它的软件源，固件只能挂 aarch64_generic
+#   的通用包源，kmod-* 一律装不上。想在刷机后补一个 kmod（exfat、USB 网卡、WireGuard…）
+#   就必须用同一份源码 + 同一份 .config 重新编一次，产物才能被内核接受。
+#
+# 做法：
+#   1. 从目标 Release 里取 config.<机型>.config（固件构建时实际用的完整 .config）
+#   2. 用同一分支/tag 克隆源码，跑同一套 target 覆盖与 feeds 钉版
+#   3. 只编请求的包（或全部 kmod），不产固件
+#   4. 打包成 tar.zst，附兼容性说明，传回同一个 Release
+#
+# 注意：产物只对「同一个 Release 编译出来的固件」有效。vermagic 与内核配置绑定，
+#       跨 Release 混装会被内核拒绝加载。
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: ' ← 要挂到哪个固件 Release（如 MSM8916-v25.12.2-2026.11.06-V21）'
+        required: true
+        type: string
+      source:
+        description: ' ← 源码（auto = 从 Release 说明里自动读）'
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - openwrt-25.12
+          - master
+          - v25.12.2
+          - v25.12.1
+          - v25.12.0
+      device:
+        description: ' ← 取哪个机型的 .config 作基线（kmod 产物对同一 Release 的所有机型通用）'
+        required: true
+        default: jz02v10
+        type: choice
+        options:
+          - jz02v10
+          - ufi001c
+          - ufi001b
+          - ufi103s
+          - qrzl903
+          - w001
+          - ufi003
+          - uz801
+          - mf32
+          - mf601
+          - wf2
+          - sp970v11
+          - sp970v10
+      packages:
+        description: ' ← 要编的包，空格或逗号分隔；填 all-kmods 表示全部内核模块'
+        required: true
+        default: all-kmods
+        type: string
+      upload:
+        description: ' ← 是否把产物挂到该 Release'
+        required: false
+        default: true
+        type: boolean
+
+env:
+  REPO_URL: https://github.com/immortalwrt/immortalwrt
+  REPO_BRANCH: master
+  CACHE_BRANCH: master
+  FEEDS_CONF: feeds.conf.default
+  DIY_P1_SH: diy-part1.sh
+  DIY_P2_SH: diy-part2.sh
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: write
+      actions: write
+    steps:
+
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: 校验 files-8916 覆盖层
+      run: |
+        chmod +x ./scripts/check-files-overlay.sh
+        ./scripts/check-files-overlay.sh
+
+    - name: 解析 Release 与配置基线
+      id: rel
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        TAG: ${{ inputs.release_tag }}
+        DEV: ${{ inputs.device }}
+        SRC_IN: ${{ inputs.source }}
+        PKGS_IN: ${{ inputs.packages }}
+      run: |
+        mkdir -p ownc
+        API="https://api.github.com/repos/${{ github.repository }}/releases/tags/$TAG"
+        CODE=$(curl -s -o ownc/release.json -w '%{http_code}' \
+                -H "Authorization: token $GITHUB_TOKEN" "$API")
+        if [ "$CODE" != "200" ]; then
+          echo "::error::找不到 Release「$TAG」（HTTP $CODE）。最近的 Release："
+          curl -s -H "Authorization: token $GITHUB_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/releases?per_page=10" \
+            | jq -r '.[] | "  - \(.tag_name)  \(.published_at)"' || true
+          exit 1
+        fi
+        echo "✓ Release: $TAG"
+
+        # ---- 源码分支：优先用 Release 说明里记录的那一个 ----
+        BODY_SRC=$(jq -r '.body // ""' ownc/release.json \
+                   | sed -n 's/^- 源码: .*@[[:space:]]*//p' | head -1 | tr -d '[:space:]')
+        echo "Release 记录的源码: ${BODY_SRC:-（读不到）}"
+
+        if [ "$SRC_IN" = "auto" ]; then
+          if [ -z "$BODY_SRC" ]; then
+            echo "::error::无法从 Release 说明里解析源码，请手动指定 source"
+            exit 1
+          fi
+          BR="$BODY_SRC"
+        else
+          BR="$SRC_IN"
+          if [ -n "$BODY_SRC" ] && [ "$BODY_SRC" != "$BR" ]; then
+            echo "::warning::你指定的是 $BR，但 Release 记录的是 $BODY_SRC；产物可能与固件内核不匹配"
+          fi
+        fi
+
+        CACHE="$BR"
+        case "$BR" in
+        v[0-9]*)
+          _ver=$(printf '%s' "$BR" | sed -E 's/^v([0-9]+\.[0-9]+).*/\1/')
+          [ -n "$_ver" ] && CACHE="openwrt-$_ver"
+          ;;
+        esac
+        echo "将使用源码 $BR（缓存按 $CACHE 复用）"
+
+        # ---- 配置基线：Release 里的 config.<机型>.config ----
+        get_asset() {
+          jq -r --arg n "$1" '.assets[] | select(.name == $n) | .url' ownc/release.json | head -1
+        }
+        NAME="config.$DEV.config"
+        URL=$(get_asset "$NAME")
+        if [ -n "$URL" ] && [ "$URL" != "null" ]; then
+          curl -sL -H "Authorization: token $GITHUB_TOKEN" \
+               -H "Accept: application/octet-stream" "$URL" -o ownc/target.config
+          echo "✓ 已下载配置基线 $NAME（$(wc -c < ownc/target.config) 字节）"
+          echo "config_src=release:$NAME" >> "$GITHUB_OUTPUT"
+        else
+          # 旧 Release 没有附带 .config：退而用仓库里的机型配置，并明确告警。
+          echo "::warning::Release 里没有 $NAME（该 Release 早于本工作流改造），回落到仓库配置，可能与固件实际配置不一致"
+          URL=$(get_asset "config.buildinfo")
+          if [ -n "$URL" ] && [ "$URL" != "null" ] && [ "$DEV" = "jz02v10" ]; then
+            curl -sL -H "Authorization: token $GITHUB_TOKEN" \
+                 -H "Accept: application/octet-stream" "$URL" -o ownc/config.buildinfo
+            echo "  已取到该 Release 的 config.buildinfo（仅 jz02v10 收录）"
+          fi
+          sh scripts/build-config.sh "$DEV" ownc/target.config
+          echo "config_src=repo:$DEV" >> "$GITHUB_OUTPUT"
+        fi
+
+        echo "REPO_BRANCH=$BR" >> "$GITHUB_ENV"
+        echo "CACHE_BRANCH=$CACHE" >> "$GITHUB_ENV"
+        echo "branch=$BR" >> "$GITHUB_OUTPUT"
+        # 分支名里的 / 会让文件 glob 和 tar 名字出问题，统一换成 -
+        SAFE=$(printf '%s' "$BR" | sed 's#/#-#g')
+        echo "safe_branch=$SAFE" >> "$GITHUB_OUTPUT"
+
+        # ---- 包清单 ----
+        PKGS=$(printf '%s' "$PKGS_IN" | tr ',' ' ' | tr -s ' ' | sed 's/^ *//; s/ *$//')
+        if [ -z "$PKGS" ]; then
+          echo "::error::packages 不能为空；填空格分隔的包名，或 all-kmods"
+          exit 1
+        fi
+        echo "packages=$PKGS" >> "$GITHUB_OUTPUT"
+        case " $PKGS " in
+          *" all-kmods "*) echo "mode=all-kmods" >> "$GITHUB_OUTPUT"; echo "模式: 全部内核模块" ;;
+          *)               echo "mode=requested" >> "$GITHUB_OUTPUT"; echo "模式: 指定包 -> $PKGS" ;;
+        esac
+
+    - name: Show hardware info
+      run: |
+        chmod 755 ./scripts/show_hardware_info.sh
+        ./scripts/show_hardware_info.sh
+
+    - name: Free Disk Space (Ubuntu)
+      uses: insightsengineering/disk-space-reclaimer@v1.1.2
+      with:
+        android: false
+        dotnet: false
+        haskell: false
+        large-packages: false
+        swap-storage: false
+        docker-images: false
+        tools-cache: true
+
+    - name: Initialization environment
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        DEPS=$(grep -vE '^[[:space:]]*(#|$)' scripts/deps-ubuntu.txt | tr '\n' ' ')
+        sudo -E apt-get -y update
+        sudo -E apt-get -y install --no-install-recommends $DEPS
+        sudo timedatectl set-timezone "$TZ"
+        sudo chmod 777 /mnt
+        df -hT
+
+    - name: Clone source code
+      working-directory: /mnt
+      run: |
+        echo "克隆 $REPO_URL 分支 $REPO_BRANCH"
+        # 只编包不产固件，浅克隆够用；万一上游有脚本依赖历史再退回完整克隆
+        git clone --depth 1 -b "$REPO_BRANCH" "$REPO_URL" openwrt \
+          || git clone -b "$REPO_BRANCH" "$REPO_URL" openwrt
+        ln -sf /mnt/openwrt $GITHUB_WORKSPACE/openwrt
+        echo "HEAD: $(git -C /mnt/openwrt rev-parse --short HEAD)"
+
+    # 与主工作流同样的时序要求：必须早于 DIY_P1
+    - name: 解析内核版本（用源码自带）
+      id: kver
+      working-directory: /mnt/openwrt
+      run: |
+        TARGET_MK="$GITHUB_WORKSPACE/scripts/msm89xx/target/linux/msm89xx/Makefile"
+        TARGET_KP=$(sed -n 's/^KERNEL_PATCHVER:= *//p' "$TARGET_MK")
+        AVAIL=$(ls target/linux/generic/kernel-* 2>/dev/null \
+                  | sed 's#.*/kernel-##' | grep -E '^[0-9]+(\.[0-9]+)*$' | sort -V | tr '\n' ' ')
+        echo "target 要求: ${TARGET_KP:-unknown}；源码自带: ${AVAIL:-（无）}"
+
+        PICK=""
+        case " $AVAIL " in *" $TARGET_KP "*) PICK="$TARGET_KP" ;; esac
+        if [ -z "$PICK" ]; then
+          PICK=$(echo $AVAIL | tr ' ' '\n' | tail -1)
+          [ -n "$PICK" ] || PICK="$TARGET_KP"
+        fi
+        echo "KERNEL_PATCHVER=$PICK" >> "$GITHUB_ENV"
+        echo "kernel=$PICK" >> "$GITHUB_OUTPUT"
+        echo "✓ 内核 $PICK"
+
+    - name: Load custom DIY_P1_SH
+      run: |
+        [ -e $FEEDS_CONF ] && mv $FEEDS_CONF openwrt/feeds.conf.default
+        chmod +x $DIY_P1_SH
+        cd openwrt
+        $GITHUB_WORKSPACE/$DIY_P1_SH
+
+    - name: 检查内核版本可用性
+      working-directory: /mnt/openwrt
+      run: |
+        KP="${KERNEL_PATCHVER}"
+        if [ -e "target/linux/generic/kernel-$KP" ] || [ -e "include/kernel-$KP" ]; then
+          echo "✅ 内核 $KP 元数据存在"
+        else
+          echo "::error::找不到 kernel-$KP 的版本/哈希文件"
+          exit 1
+        fi
+
+    - name: Update feeds
+      run: |
+        cd openwrt
+        ./scripts/feeds update -a
+
+    - name: Install feeds
+      run: |
+        cd openwrt
+        ./scripts/feeds install -a -f
+
+    - name: remove warning
+      run: |
+        chmod 755 $GITHUB_WORKSPACE/scripts/diy-part.sh
+        $GITHUB_WORKSPACE/scripts/diy-part.sh
+
+    - name: 恢复配置基线并追加请求的包
+      run: |
+        cd openwrt
+        cp "$GITHUB_WORKSPACE/ownc/target.config" .config
+
+        # 固件构建时留下的 .config 可能带着绝对路径缓存项，先清掉
+        sed -i '/^CONFIG_CCACHE_DIR=/d' .config
+
+        if [ "${{ steps.rel.outputs.mode }}" = "all-kmods" ]; then
+          echo "→ 打开 CONFIG_ALL_KMODS"
+          grep -q '^# CONFIG_ALL_KMODS is not set' .config \
+            && sed -i 's/^# CONFIG_ALL_KMODS is not set/CONFIG_ALL_KMODS=y/' .config \
+            || echo 'CONFIG_ALL_KMODS=y' >> .config
+          grep -q '^CONFIG_ALL_KMODS=y' .config || echo 'CONFIG_ALL_KMODS=y' >> .config
+        else
+          for p in ${{ steps.rel.outputs.packages }}; do
+            echo "→ 选中 $p"
+            sed -i "/^CONFIG_PACKAGE_${p}=/d; /^# CONFIG_PACKAGE_${p} is not set/d" .config
+            echo "CONFIG_PACKAGE_${p}=y" >> .config
+          done
+        fi
+
+        echo "--- 追加后的关键行 ---"
+        grep -E '^CONFIG_(ALL_KMODS|PACKAGE_(kmod|luci-app))' .config | tail -5 || true
+
+    - name: make defconfig
+      run: |
+        cd openwrt
+        make defconfig V=s
+        if ! grep -q '^CONFIG_TARGET_msm89xx=y' .config; then
+          echo "::error::defconfig 之后没有 CONFIG_TARGET_msm89xx=y，配置基线与源码不匹配"
+          exit 1
+        fi
+        echo "✅ 目标仍是 msm89xx"
+
+    - name: 校验请求的包确实可选
+      run: |
+        cd openwrt
+        if [ "${{ steps.rel.outputs.mode }}" = "all-kmods" ]; then
+          grep -q '^CONFIG_ALL_KMODS=y' .config || { echo "::error::CONFIG_ALL_KMODS 未生效"; exit 1; }
+          echo "✅ ALL_KMODS 已生效"
+          echo "defconfig 后启用的 kmod 数量: $(grep -c '^CONFIG_PACKAGE_kmod-.*=y' .config)"
+        else
+          FAIL=0
+          for p in ${{ steps.rel.outputs.packages }}; do
+            if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
+              echo "  [OK] $p"
+            else
+              echo "  [FAIL] $p 被 defconfig 丢弃（该包在当前内核/分支下不可用，或包名写错）"
+              FAIL=$((FAIL+1))
+            fi
+          done
+          [ "$FAIL" -eq 0 ] || { echo "::error::$FAIL 个包不可用"; exit 1; }
+        fi
+
+    - name: Cache ccache
+      uses: actions/cache@v5
+      with:
+        path: /mnt/openwrt/.ccache
+        key: kmod-ccache-msm8916-${{ env.CACHE_BRANCH }}-${{ github.run_id }}
+        restore-keys: |
+          kmod-ccache-msm8916-${{ env.CACHE_BRANCH }}-
+          ccache-msm8916-${{ env.CACHE_BRANCH }}-
+          ccache-msm8916-
+
+    - name: Setup ccache
+      run: |
+        mkdir -p /mnt/openwrt/.ccache
+        echo "CCACHE_DIR=/mnt/openwrt/.ccache" >> "$GITHUB_ENV"
+        echo "CCACHE_BASEDIR=/mnt/openwrt" >> "$GITHUB_ENV"
+        echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
+        ccache -M 5G
+        ccache -o compression=true
+        ccache -o compression_level=1
+        ccache -o inode_cache=false
+        ccache -o compiler_check=content
+        ccache -o sloppiness=file_stat_matches,include_file_ctime,include_file_mtime,time_macros,pch_defines
+
+    - name: 解析编译目标
+      id: targets
+      run: |
+        chmod +x scripts/find-package.sh
+        TARGETS=""
+        if [ "${{ steps.rel.outputs.mode }}" = "all-kmods" ]; then
+          # 绝大多数 kmod 在 package/kernel/linux（modules/*.mk），WiFi 驱动在 mac80211
+          TARGETS="package/kernel/linux package/kernel/mac80211"
+        else
+          for p in ${{ steps.rel.outputs.packages }}; do
+            d=$(scripts/find-package.sh "$GITHUB_WORKSPACE/openwrt" "$p") || {
+              echo "::error::无法解析包 $p 的编译目录"
+              exit 1
+            }
+            echo "  $p -> $d"
+            case " $TARGETS " in *" $d "*) ;; *) TARGETS="$TARGETS $d" ;; esac
+          done
+        fi
+        TARGETS="${TARGETS# }"
+        echo "targets=$TARGETS" >> "$GITHUB_OUTPUT"
+        echo "===== 编译目标 ====="
+        for t in $TARGETS; do echo "  $t"; done
+
+    - name: 编译（只编包，不产固件）
+      run: |
+        cd openwrt
+        echo "===== ccache BEFORE ====="
+        ccache --show-stats
+        set +e
+        RC=0
+        for t in ${{ steps.targets.outputs.targets }}; do
+          echo "===== make $t/compile ====="
+          make -j$(nproc) "$t/compile" V=s
+          r=$?
+          if [ $r -ne 0 ]; then
+            echo "::warning::$t 编译失败（退出码 $r），继续下一个目标"
+            RC=$r
+          fi
+        done
+        set -e
+        echo "===== ccache AFTER ====="
+        ccache --show-stats
+        exit $RC
+
+    - name: 收集产物
+      id: collect
+      if: always()
+      run: |
+        cd openwrt
+        mkdir -p "$GITHUB_WORKSPACE/kmods/packages"
+        # 全新源码树，bin/packages 里只有本次编出来的包（含依赖），全收即可
+        N=0
+        for f in $(find bin/packages -type f \( -name '*.apk' -o -name '*.ipk' \) 2>/dev/null); do
+          cp -n "$f" "$GITHUB_WORKSPACE/kmods/packages/" && N=$((N+1))
+        done
+        echo "收集到 $N 个包"
+        ls -lh "$GITHUB_WORKSPACE/kmods/packages" | head -30
+        echo "count=$N" >> "$GITHUB_OUTPUT"
+        if [ "$N" -eq 0 ]; then
+          echo "::error::没有生成任何包，检查上面的编译日志"
+        fi
+
+    - name: 生成兼容性说明与安装脚本
+      if: steps.collect.outputs.count != '0'
+      env:
+        TAG: ${{ inputs.release_tag }}
+        DEV: ${{ inputs.device }}
+      run: |
+        cd kmods
+        KFILE=""
+        for f in ../openwrt/target/linux/generic/kernel-${{ steps.kver.outputs.kernel }} \
+                 ../openwrt/include/kernel-${{ steps.kver.outputs.kernel }}; do
+          [ -f "$f" ] && KFILE="$f" && break
+        done
+
+        {
+          echo "MSM8916 kmod 产物 / 兼容性说明"
+          echo "================================================"
+          echo "对应固件 Release : $TAG"
+          echo "源码分支/tag     : ${{ steps.rel.outputs.branch }}"
+          echo "内核 PATCHVER    : ${{ steps.kver.outputs.kernel }}"
+          echo "配置基线          : ${{ steps.rel.outputs.config_src }}"
+          echo "配置 SHA256      : $(sha256sum ../openwrt/.config | awk '{print $1}')"
+          echo "构建方式          : ${{ steps.rel.outputs.mode }}"
+          echo "包数量            : $(ls packages | wc -l)"
+          echo "构建时间(UTC)     : $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo ""
+          echo "内核版本文件内容（$KFILE）："
+          [ -n "$KFILE" ] && cat "$KFILE" || echo "  （未找到）"
+          echo ""
+          echo "安装前提"
+          echo "------------------------------------------------"
+          echo "1. 只能装到 $TAG 这一个 Release 编出来的固件上。"
+          echo "   kmod 的 vermagic 与内核版本和配置绑定，跨 Release 混装会被内核拒绝加载"
+          echo "   （报错形如 'module verification failed' 或 'version magic ... should be ...'）。"
+          echo "2. 内核 PATCHVER 与配置 SHA256 都一致才能保证可加载。"
+          echo ""
+          echo "安装方法"
+          echo "------------------------------------------------"
+          echo "把 packages/ 整个目录传到设备后："
+          echo "  cd packages"
+          echo "  sh ../install.sh          # 自动判断 apk / opkg"
+          echo ""
+          echo "包清单"
+          echo "------------------------------------------------"
+          ls packages
+        } > COMPAT.txt
+        cat COMPAT.txt
+
+        cat > install.sh <<'EOS'
+        #!/bin/sh
+        # 在设备上安装同目录 packages/ 里的全部包。
+        # 只对 COMPAT.txt 里记录的那个固件 Release 有效。
+        set -e
+        cd "$(dirname "$0")"
+
+        if command -v apk >/dev/null 2>&1; then
+        	echo "使用 apk 安装（ImmortalWrt 25.12+）"
+        	apk add --allow-untrusted --no-network ./packages/*.apk
+        elif command -v opkg >/dev/null 2>&1; then
+        	echo "使用 opkg 安装"
+        	opkg install ./packages/*.ipk
+        else
+        	echo "没找到 apk 也没找到 opkg，手动安装 packages/ 里的包" >&2
+        	exit 1
+        fi
+        echo "完成"
+        EOS
+        chmod +x install.sh
+
+    - name: 打包
+      if: steps.collect.outputs.count != '0'
+      id: pack
+      run: |
+        PREFIX="kmods-${{ steps.rel.outputs.safe_branch }}-${{ inputs.device }}-${{ steps.kver.outputs.kernel }}"
+        NAME="$PREFIX-$(date +%Y%m%d-%H%M)"
+        echo "name=$NAME" >> "$GITHUB_OUTPUT"
+        echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
+        tar --zstd -cf "$NAME.tar.zst" -C kmods .
+        ls -lh "$NAME.tar.zst"
+        cp kmods/COMPAT.txt "$NAME.COMPAT.txt"
+
+    - name: 上传构建产物（供直接下载）
+      if: steps.collect.outputs.count != '0'
+      uses: actions/upload-artifact@v7
+      with:
+        name: msm8916-kmods
+        path: |
+          ${{ steps.pack.outputs.prefix }}-*.tar.zst
+          ${{ steps.pack.outputs.prefix }}-*.COMPAT.txt
+        if-no-files-found: error
+
+    - name: 挂到目标 Release
+      if: steps.collect.outputs.count != '0' && inputs.upload
+      uses: ncipollo/release-action@v1
+      with:
+        tag: ${{ inputs.release_tag }}
+        allowUpdates: true
+        replacesArtifacts: true
+        omitBody: true
+        omitName: true
+        artifacts: |
+          ${{ steps.pack.outputs.prefix }}-*.tar.zst
+          ${{ steps.pack.outputs.prefix }}-*.COMPAT.txt
+        artifactErrorsFailBuild: false
+
+    - name: 结果摘要
+      if: always()
+      run: |
+        {
+          echo "### kmod 单独编译结果"
+          echo ""
+          echo "| 项 | 值 |"
+          echo "| --- | --- |"
+          echo "| 目标 Release | \`${{ inputs.release_tag }}\` |"
+          echo "| 源码 | \`${{ steps.rel.outputs.branch }}\` |"
+          echo "| 内核 | \`${{ steps.kver.outputs.kernel }}\` |"
+          echo "| 配置基线 | \`${{ steps.rel.outputs.config_src }}\` |"
+          echo "| 模式 | \`${{ steps.rel.outputs.mode }}\` |"
+          echo "| 包数量 | ${{ steps.collect.outputs.count }} |"
+          echo "| 产物 | \`${{ steps.pack.outputs.name }}.tar.zst\` |"
+        } >> "$GITHUB_STEP_SUMMARY"
