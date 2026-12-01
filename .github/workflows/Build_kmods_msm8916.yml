@@ -168,6 +168,21 @@ jobs:
           echo "config_src=repo:$DEV" >> "$GITHUB_OUTPUT"
         fi
 
+        # ---- 固件包清单：收集阶段用它剔除固件里已有的包 ----
+        # 固件附带的文件名形如 immortalwrt-msm89xx-msm8916-openstick-<机型>.manifest
+        MNAME=$(jq -r '.assets[].name' ownc/release.json | grep -E -- "-${DEV}\.manifest$" | head -1 || true)
+        if [ -n "$MNAME" ]; then
+          MURL=$(get_asset "$MNAME")
+          if [ -n "$MURL" ] && [ "$MURL" != "null" ]; then
+            curl -sL -H "Authorization: token $GITHUB_TOKEN" \
+                 -H "Accept: application/octet-stream" "$MURL" -o "$GITHUB_WORKSPACE/fw.manifest"
+            echo "✓ 已下载固件包清单 $MNAME（$(wc -l < "$GITHUB_WORKSPACE/fw.manifest") 行）"
+          fi
+        fi
+        if [ ! -s "$GITHUB_WORKSPACE/fw.manifest" ]; then
+          echo "::warning::Release 里没找到 $DEV 的 .manifest，补装包将不过滤固件已有的包"
+        fi
+
         echo "REPO_BRANCH=$BR" >> "$GITHUB_ENV"
         echo "CACHE_BRANCH=$CACHE" >> "$GITHUB_ENV"
         echo "branch=$BR" >> "$GITHUB_OUTPUT"
@@ -431,38 +446,80 @@ jobs:
       if: always()
       run: |
         cd openwrt
-        mkdir -p "$GITHUB_WORKSPACE/kmods/packages"
+        DEST="$GITHUB_WORKSPACE/kmods/packages"
+        mkdir -p "$DEST"
 
         # apk 有两个落点，必须都扫：
-        #   bin/packages/<arch>/<feed>/          通用包（firmware 之类）
-        #   bin/targets/<target>/<subtarget>/packages/   kmod 和 libc/libgcc 这类跟 target 绑定的包
-        # 只扫 bin/packages 会漏掉全部 kmod —— 首次运行就漏了 141 个，只收到 3 个 firmware 包。
-        N=0
+        #   bin/packages/<arch>/<feed>/                 通用包（firmware 之类）
+        #   bin/targets/<target>/<subtarget>/packages/  kmod 和 libc/libgcc 这类跟 target 绑定的包
+        # 只扫 bin/packages 会漏掉全部 kmod —— 首次运行就漏了 141 个。
+        RAW=0
         for f in $(find bin/packages bin/targets -type f \( -name '*.apk' -o -name '*.ipk' \) 2>/dev/null); do
-          cp -n "$f" "$GITHUB_WORKSPACE/kmods/packages/" && N=$((N+1))
+          cp -n "$f" "$DEST/" && RAW=$((RAW+1))
         done
-        echo "收集到 $N 个包"
-        ls -lh "$GITHUB_WORKSPACE/kmods/packages" | head -30
-        echo "count=$N" >> "$GITHUB_OUTPUT"
-        if [ "$N" -eq 0 ]; then
-          echo "::error::没有生成任何包，检查上面的编译日志"
-          exit 1
+        echo "编译产出 $RAW 个包"
+
+        # 包名归一：从文件名剥掉版本和发布号
+        #   kmod-fs-exfat-6.12.103-r1.apk   -> kmod-fs-exfat
+        #   kernel-6.12.103~e49a7780-r1.apk -> kernel
+        #   foo_1.2-1_aarch64_generic.ipk   -> foo
+        pkgname() {
+          case "$1" in
+            *.apk) echo "$1" | sed -E 's/-[0-9][^-]*-r[0-9]+\.apk$//' ;;
+            *.ipk) echo "$1" | sed -E 's/\.ipk$//; s/_[0-9][^_]*.*$//' ;;
+          esac
+        }
+
+        # 用固件自己的 manifest 剔除已安装的包。
+        # 不过滤的话：.config 里 143 个 kmod 本来就在固件里，补装包会变成 144 个 / 2.9MB，
+        # 中间还夹着 kernel、libc、libgcc 这类系统包。install.sh 是 apk add 全部包，
+        # 在运行中的设备上重装 kernel 有风险。过滤后只剩真正缺的那几个（实测 144 -> 3）。
+        FW="$GITHUB_WORKSPACE/fw.manifest"
+        KEEP=0
+        if [ -s "$FW" ]; then
+          awk -F' - ' '{print $1}' "$FW" | tr -d '\r' | sed 's/[[:space:]]*$//' | grep -v '^$' | sort -u > /tmp/fw-names.txt
+          echo "固件内包数: $(wc -l < /tmp/fw-names.txt)"
+          DROP=0
+          for f in "$DEST"/*.apk "$DEST"/*.ipk; do
+            [ -f "$f" ] || continue
+            if grep -qxF "$(pkgname "$(basename "$f")")" /tmp/fw-names.txt; then
+              rm -f "$f"; DROP=$((DROP+1))
+            else
+              KEEP=$((KEEP+1))
+            fi
+          done
+          echo "剔除固件已有的 $DROP 个，保留 $KEEP 个需要补装的"
+        else
+          echo "::warning::没取到固件 manifest，不做过滤（补装包会包含固件已有的包）"
+          KEEP=$RAW
         fi
 
-        # 逐个核对请求的包确实产出了。只数总数不够——首次运行收集到 3 个包就"成功"了，
-        # 但里面一个请求的 kmod 都没有。
+        ls -lh "$DEST" | head -40
+        echo "count=$KEEP" >> "$GITHUB_OUTPUT"
+        if [ "$KEEP" -eq 0 ]; then
+          echo "::warning::过滤后没有需要补装的包，本次不产出"
+        fi
+
+        # 逐个核对请求的包：要么产出了，要么固件里本来就有（那就不需要补装）。
         if [ "${{ steps.rel.outputs.mode }}" = "requested" ]; then
           miss=0
           for p in ${{ steps.rel.outputs.packages }}; do
-            if ls "$GITHUB_WORKSPACE/kmods/packages" | grep -q "^${p}-"; then
-              echo "  ✓ $p"
+            found=0
+            for f in "$DEST"/*.apk "$DEST"/*.ipk; do
+              [ -f "$f" ] || continue
+              if [ "$(pkgname "$(basename "$f")")" = "$p" ]; then found=1; break; fi
+            done
+            if [ "$found" -eq 1 ]; then
+              echo "  ✓ $p 需要补装"
+            elif [ -f /tmp/fw-names.txt ] && grep -qxF "$p" /tmp/fw-names.txt; then
+              echo "  · $p 固件里已有，无需补装"
             else
-              echo "::error::请求的 $p 没有产出 apk"
+              echo "::error::$p 既没产出、也不在固件清单里"
               miss=$((miss+1))
             fi
           done
           if [ "$miss" -gt 0 ]; then
-            echo "::error::$miss 个请求的包没编出来"
+            echo "::error::$miss 个请求的包没解决"
             exit 1
           fi
         fi
@@ -490,6 +547,7 @@ jobs:
           echo "配置 SHA256      : $(sha256sum ../openwrt/.config | awk '{print $1}')"
           echo "构建方式          : ${{ steps.rel.outputs.mode }}"
           echo "包数量            : $(ls packages | wc -l)"
+          echo "过滤              : 已剔除固件 manifest 里已有的包，只保留需要补装的"
           echo "构建时间(UTC)     : $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           echo ""
           echo "内核版本文件内容（$KFILE）："
