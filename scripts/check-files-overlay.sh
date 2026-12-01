@@ -58,6 +58,8 @@ for u in "$UCI_DIR"/*; do
 done
 
 # 3. shebang 与可执行位
+#    init.d / hotplug.d 会被直接执行，必须有执行位；
+#    uci-defaults 由 /etc/init.d/boot 以「. 文件名」方式 source 执行，不需要执行位。
 for f in "$INIT_DIR"/* "$UCI_DIR"/* "$OV"/etc/hotplug.d/*/*; do
 	[ -f "$f" ] || continue
 	rel=${f#"$ROOT"/}
@@ -67,6 +69,9 @@ for f in "$INIT_DIR"/* "$UCI_DIR"/* "$OV"/etc/hotplug.d/*/*; do
 		fail=$((fail + 1))
 		continue
 	fi
+	case "$rel" in
+	*/uci-defaults/*) continue ;;
+	esac
 	[ -x "$f" ] || {
 		echo "  [WARN] $rel 没有可执行位"
 		echo "::warning::$rel 没有可执行位，覆盖进固件后可能无法运行"
