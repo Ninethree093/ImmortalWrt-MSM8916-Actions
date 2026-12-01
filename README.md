@@ -267,6 +267,26 @@ flash.zip                        首次刷机用的线刷包
 
 纯用户态的包（`luci-app-*`、`curl`、`python3` 之类）不受影响，正常 `apk add` 就能装。
 
+### 上游 rust 包的坑（已规避）
+
+`feeds/packages/lang/rust/Makefile` 里写死了 `--set=llvm.download-ci-llvm=true`，rustc 的 bootstrap 会按版本对应的 commit 去 `ci-artifacts.rust-lang.org` 下载**预编译 LLVM**。稳定版的 commit 常常没有这份产物，于是：
+
+```
+downloading https://ci-artifacts.rust-lang.org/rustc-builds/<commit>/rust-dev-<ver>-x86_64-unknown-linux-gnu.tar.xz
+curl: (22) The requested URL returned error: 404
+ERROR: failed to download llvm from ci
+ERROR: package/feeds/packages/rust [host] failed to build.
+```
+
+2026-12-01 的构建就死在这里。关掉 `download-ci-llvm` 并不划算——那会改用源码编译 LLVM，单这一步就要 1~3 小时。
+
+本仓库的配置里所有 rust 相关包都是关闭的，这个 host 包用不上，所以构建时会由 `scripts/fix-rust-host.sh` 把它的 Makefile 换成占位文件，让这个目录下无事可做。
+
+- 脚本会先检查 `.config`：只要发现有 rust 相关包被启用（`shadowsocks-rust-*`、`rustdesk-*`、`python3-cryptography` 等），就**不替换**，只打告警，保持上游行为
+- 想恢复上游原始 Makefile：`git -C openwrt/feeds/packages checkout -- lang/rust/Makefile`，或重新 `./scripts/feeds update -a`
+
+如果你确实需要某个 rust 包，把 rust 的 `PKG_VERSION` 换成一个 `ci-artifacts` 里仍有产物的版本，或者接受源码编译 LLVM 的耗时。
+
 ## 刷机
 
 - 首次刷机：下载仓库里的 `flash.zip` 并解压 —— **不执行这一步无法开机**
