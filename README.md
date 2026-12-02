@@ -1,3 +1,16 @@
+> [!IMPORTANT]
+> ### ⚠️ 本仓库已迁移，不再更新
+>
+> **新地址：<https://github.com/Ninethree093/MSM8916-ImmortalWrt-Actions>**
+>
+> 代码、工作流和 **V36 及以后**的 Release 都已搬到新仓库。新仓库已脱离 fork，是独立项目，不再有 “forked from”。
+>
+> - 想编译固件、看文档、提 issue → 去新仓库
+> - 刷了 V36 或更新固件、要补装 kmod → 去新仓库对应 Release 里找 `kmods-*.tar.zst`
+> - 本仓库只保留 **V31 及更早**的历史 Release 作为存档，不会再更新
+
+---
+
 # ImmortalWrt-MSM8916-Actions
 
 用 GitHub Actions 给 **高通 msm8916（OpenStick 系列 4G 棒子）** 编译 ImmortalWrt 固件的独立项目。
